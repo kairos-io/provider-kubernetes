@@ -539,6 +539,90 @@ read.
   and can be removed with `sudo /usr/bin/ctr -n k8s.io images rm <name>`; an
   air-gapped node that failed to bootstrap should be reinstalled from a fixed image.
 
+### An image pull was refused by `provider-kubernetes-image-verifier`
+
+A pull of a **bundled** control-plane reference failed, and the error names this
+verifier rather than the registry. kubelet surfaces it on the pod
+(`kubectl describe pod`), and containerd logs it:
+
+```sh
+sudo journalctl -u containerd --no-pager | grep -i 'image verifier'
+```
+
+The message gives the whole story -- the reference, the digest the registry
+offered, both digests `images.lock` attests for it, and whether that pin is
+attested or an unsigned bundle pin:
+
+```
+provider-kubernetes-image-verifier: REFUSED registry.k8s.io/kube-apiserver:v1.37.0:
+images.lock pins it to sha256:<index> (index) or sha256:<platform> (platform manifest)
+[attested], registry offered sha256:<other>. Remedy: use a digest-preserving mirror
+(certs.d/hosts.toml), pull by digest, or rebuild the OS image to re-pin.
+See docs/security.md R-IMGPROV.
+```
+
+This is the control working: the reference resolved to content the OS image did
+not attest. It cannot tell an attack from a legitimate change, so judge the cause:
+
+- **A mirror that does not preserve digests.** A pull-through cache (a Harbor or
+  Zot proxy) preserves the index digest and is fine. A mirror populated by
+  `docker pull` then `docker push`, which re-compresses layers or rewrites media
+  types, produces a different index digest and is refused. Populate mirrors with
+  `crane copy` or `skopeo copy`, which preserve digests.
+- **An upstream tag that was re-pushed.** Rebuild the OS image so `images.lock`
+  records the new digest.
+- **The reference was never meant to be pinned.** Only the references in
+  `images.lock` are. Pulling the same content by digest
+  (`<repo>@sha256:<digest>`) is allowed, because containerd authenticates that
+  mapping itself.
+- **Genuinely unexpected content.** Then the refusal did its job; do not work
+  around it.
+
+Confirm what the node pins, and what the verifier decides, without guessing:
+
+```sh
+sudo /usr/bin/cat /system/provider-kubernetes/images/images.lock
+```
+
+```sh
+sudo /usr/lib/containerd/image-verifier/bin/provider-kubernetes-image-verifier -name registry.k8s.io/kube-apiserver:v1.37.0 -digest sha256:<digest-to-test> -stdin-media-type application/vnd.oci.descriptor.v1+json < /dev/null; echo "exit=$?"
+```
+
+`exit=0` allows the pull, `exit=1` refuses it and prints the reason. An allow
+prints nothing, by design.
+
+**Break glass.** If you must pull despite the pin, point containerd's
+`bin_dir` at an empty directory **inside the image** and restart containerd -- an
+absent or empty `bin_dir` is an explicit allow. Do not point it under `/opt`:
+that path is persistent and writable, and containerd executes everything in it as
+root on every pull. Prefer a digest reference or an image rebuild.
+
+**If the kubelet reports no container runtime at all** and `crictl` fails with
+`Unimplemented`, this verifier is not the cause either -- but a related setting
+is. The shipped containerd config sets `registry.config_path`, which is
+incompatible with the deprecated `registry.mirrors`; setting both makes
+containerd refuse to load its CRI image plugin and everything depending on it,
+while the daemon itself stays up:
+
+```sh
+sudo journalctl -u containerd --no-pager | grep 'invalid cri image config'
+```
+
+Remove the `registry.mirrors` table and configure the mirror under
+`/etc/containerd/certs.d/<host>/hosts.toml` instead. That form is the supported
+one, it survives containerd 2.4 (which removes `mirrors`), and it keeps image
+verification in the pull path -- the `mirrors` form silently disables it.
+
+**If pulls of images that are NOT bundled also fail**, the verifier is not the
+cause of those; check the `fork/exec` and PATH entries above. If *every* pull on
+the node fails with `image verifier bindir returned error`, the entry in that
+directory is not executable (wrong mode, wrong architecture, or not statically
+linked) -- containerd treats its own exec failure as a refusal. Verify with:
+
+```sh
+sudo /usr/bin/stat -c '%F %u:%g %a' /usr/lib/containerd/image-verifier/bin/provider-kubernetes-image-verifier
+```
+
 ### Upgrade didn't run, or was refused
 
 - **Nothing happened after booting a newer image.** An upgrade runs only when you

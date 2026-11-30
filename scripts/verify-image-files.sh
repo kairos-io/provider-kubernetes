@@ -31,8 +31,12 @@
 #       internal plugin and both erofs plugins disabled (`opt` would otherwise prepend
 #       the persistent /opt/containerd/bin to the daemon's own PATH; the erofs plugins
 #       look up mkfs.erofs by name), the image-verifier bin_dir and the NRI
-#       plugin_path moved out of /opt, and the absolute shim and runc paths;
-#   (8) the two image-only directories containerd executes from ship empty;
+#       plugin_path moved out of /opt, and the absolute shim and runc paths. It also
+#       carries the four ADR-20 lines that keep CRI pulls on the pull path the image
+#       verifier can see, and NONE of the keys that silently bypass it (the absence
+#       set: each of those seven conditions is non-bypassing only while unset);
+#   (8) the image-only NRI plugin_path, which containerd launches every executable
+#       in at daemon start, ships empty;
 #   (9) every name containerd, its shim, its CNI plugins or the kubelet resolve BY
 #       NAME either already exists inside the image on the daemons' PATH as a
 #       root-owned regular file with an exact mode (0755, or 4755 for the base
@@ -62,6 +66,21 @@
 #       /usr/lib/systemd/system/multi-user.target.wants named after the unit whose
 #       target is exactly `../<unit>` -- relative, so it can never point out of the
 #       image -- and the one-time migration unit is among them.
+# Finally it asserts the ADR-20 image verifier, the one thing in the image that
+# containerd runs as root on EVERY image pull and that can refuse the pull:
+#  (13) the image-verifier bin_dir holds exactly ONE entry and it is a regular
+#       file. Not a symlink, and above all not a directory: containerd's
+#       os.ReadDir lists directories too and execs every entry it lists, and an
+#       exec that FAILS is returned as an error, which fails the pull rather than
+#       merely rejecting it -- so one stray entry blocks every pull on the node,
+#       workloads included. The entry's owner and mode are in (2). Then three real
+#       exec cases against the SHIPPED image: an unlisted reference is allowed
+#       (every workload pull depends on that), the first images.lock reference at
+#       its REAL digest is allowed (this is the load-bearing one -- it proves the
+#       lock path, the mode and the parse on the shipped layout, where a wrong
+#       path would leave a silent no-op that the other two cases still pass), and
+#       the same reference at a digest the lock does not pin exits exactly 1 with
+#       REFUSED on stdout (containerd reads the reason from stdout only).
 # S19-11 requires (10)-(12) on the e2e node image as well, which FROM-derives the
 # release image and used to re-run `systemctl enable ... || true`: pass
 # --units-only to check just those on a derived image.
@@ -81,6 +100,7 @@ readonly DIRS=(
   /opt/cni
   /opt/cni/bin
   /etc/containerd
+  /etc/containerd/certs.d
   /usr/lib/systemd/system/containerd.service.d
   /usr/lib/systemd/system/kubelet.service.d
   /usr/lib/containerd
@@ -103,6 +123,7 @@ readonly BINARIES=(
   /usr/bin/ctr
   /usr/bin/runc
   /system/providers/agent-provider-kubernetes
+  /usr/lib/containerd/image-verifier/bin/provider-kubernetes-image-verifier
 )
 # Configuration files the Dockerfile installs. The unit files and the kubeadm
 # drop-in are NOT here: check (11) covers them, so that --units-only can run the
@@ -127,11 +148,20 @@ readonly EXACT_COPIES=(
   "/usr/lib/systemd/system/containerd.service.d/50-provider-kubernetes-exec-path.conf|usr-lib-systemd/containerd.service.d/50-provider-kubernetes-exec-path.conf"
   "/usr/lib/systemd/system/kubelet.service.d/50-provider-kubernetes-exec-path.conf|usr-lib-systemd/kubelet.service.d/50-provider-kubernetes-exec-path.conf"
 )
-# (7) containerd config lines (ADR-19 U1). Each must appear exactly once among the
-# file's uncommented lines, after trimming the indentation. The same values are
-# asserted against the SOURCE file by TestContainerdConfigClosesPersistentExecPaths
-# (image_exec_path_test.go), so an edit that never reaches the image fails there and
-# an image that lost the setting fails here.
+# (7) containerd config lines (ADR-19 U1, ADR-20). Each must appear exactly once
+# among the file's uncommented lines, after trimming the indentation. The same
+# values are asserted against the SOURCE file by
+# TestContainerdConfigClosesPersistentExecPaths and
+# TestContainerdConfigKeepsPullsOnTheVerifiedPath (image_exec_path_test.go), so an
+# edit that never reaches the image fails there and an image that lost the setting
+# fails here.
+#
+# The last four are ADR-20. use_local_image_pull and the three keys around it keep
+# CRI pulls on the transfer service, which is the ONLY pull path containerd's image
+# verifier sees; max_verifiers and per_verifier_timeout pin the verifier's own
+# budget (a cap below the number of entries silently skips the excess, and 0 skips
+# every verifier); config_path is what makes the deprecated `mirrors` form fail
+# loudly instead of silently bypassing the verifier.
 readonly CONTAINERD_CONFIG=/etc/containerd/config.toml
 readonly CONTAINERD_CONFIG_LINES=(
   'disabled_plugins = ["io.containerd.internal.v1.opt", "io.containerd.differ.v1.erofs", "io.containerd.snapshotter.v1.erofs"]'
@@ -139,6 +169,31 @@ readonly CONTAINERD_CONFIG_LINES=(
   'plugin_path = "/usr/lib/nri/plugins"'
   'runtime_path = "/usr/bin/containerd-shim-runc-v2"'
   'BinaryName = "/usr/bin/runc"'
+  'use_local_image_pull = false'
+  'config_path = "/etc/containerd/certs.d"'
+  'max_verifiers = 10'
+  'per_verifier_timeout = "10s"'
+)
+# (7b) ADR-20 absence set: the CRI image-config keys that make
+# CheckLocalImagePullConfigs (internal/cri/config/config.go:557 at v2.3.5) set
+# UseLocalImagePull = true, which bypasses the image verifier ENTIRELY. Each of
+# the seven conditions is non-bypassing only while its key is unset, so absence --
+# not a value -- is the assertion: registry.mirrors / .configs / .auths non-empty,
+# discard_unpacked_layers = true, image_pull_with_sync_fs = true,
+# disable_snapshot_annotations = false (note the inversion), and
+# max_concurrent_downloads != 3, a performance knob compared against a hardcoded
+# literal. Matched as substrings so that both a `key = value` line and a
+# `[...registry.mirrors."host"]` table header are caught; an empty mirrors table is
+# enough to trigger the fallback. `containerd config dump` does NOT reveal the
+# fallback, so this gate is the only cheap place to catch it.
+readonly CONTAINERD_CONFIG_ABSENT=(
+  'registry.mirrors'
+  'registry.configs'
+  'registry.auths'
+  'discard_unpacked_layers'
+  'image_pull_with_sync_fs'
+  'disable_snapshot_annotations'
+  'max_concurrent_downloads'
 )
 # (9) The directories containerd and the kubelet search, in order: exactly
 # internal/hostexec.ChildPATH, which the drop-ins set (a Go test binds the two).
@@ -191,12 +246,42 @@ readonly CLOSED_PLUGIN_URIS=(
   io.containerd.snapshotter.v1.erofs
 )
 # (8) directories containerd is configured to execute from, which must ship empty:
-# an entry here would run as root at every daemon start (NRI) or on every image
-# pull (image verifier).
+# an entry here would run as root at every daemon start.
+#
+# The image-verifier bin_dir was in this list until ADR-20 and is DELIBERATELY out
+# of it now: it ships exactly one entry, the verifier itself, and check (13) below
+# asserts that -- exactly one entry, a regular file, and the three exec cases. The
+# inversion is bound in Go as well (TestImageVerifierIsInstalledNotAbsent in
+# image_exec_path_test.go reads these two arrays), so putting it back here, or
+# dropping the verifier from BINARIES, fails `make test` too.
 readonly EMPTY_EXEC_DIRS=(
-  /usr/lib/containerd/image-verifier/bin
   /usr/lib/nri/plugins
 )
+
+# (13) ADR-20: the containerd bindir image verifier. bin_dir is the one directory
+# in the image whose contents containerd runs as root on EVERY image pull, with
+# the power to refuse the pull, so this gate is about what IS there as much as
+# about what it decides.
+readonly IMAGE_VERIFIER_BIN_DIR=/usr/lib/containerd/image-verifier/bin
+readonly IMAGE_VERIFIER=/usr/lib/containerd/image-verifier/bin/provider-kubernetes-image-verifier
+# containerd's DEFAULT bin_dir, which an operator who replaces /etc/containerd/
+# config.toml wholesale -- a standard air-gap instruction -- falls back to. /opt is
+# PERSISTENT and writable on Kairos, so the image must not ship a landing site
+# there: absent means the fallback hits a missing directory, which bindir treats as
+# an explicit no-exec OK (bindir.go:62-67), rather than a root-exec-on-every-pull
+# hook in a writable directory (the ADR-19 U1 hazard, re-opened).
+readonly IMAGE_VERIFIER_DEFAULT_DIR=/opt/containerd/image-verifier
+# The argv containerd passes (pkg/imageverifier/bindir/bindir.go runVerifier). It
+# always sends a media type, so these cases send it too; stdin is closed, which is
+# what `docker run` without -i gives.
+readonly OCI_DESCRIPTOR_MEDIA_TYPE=application/vnd.oci.descriptor.v1+json
+# A length-preserving, canonical sha256 that no bundled image can have.
+readonly UNPINNED_DIGEST=sha256:0000000000000000000000000000000000000000000000000000000000000000
+# A reference images.lock never carries, standing in for every workload image on
+# the node: it must be ALLOWED, and silently.
+readonly UNLISTED_REF=docker.io/library/nginx:1.27
+readonly BUNDLE_DIR=/system/provider-kubernetes/images
+readonly BUNDLE_LOCK=/system/provider-kubernetes/images/images.lock
 
 # (10)-(12) ADR-19 U2: the units are a property of the booted image.
 # The directory that holds them, the one the kubeadm drop-in lives in, and the
@@ -357,6 +442,148 @@ want_once() {
   echo "ok: ${file} has exactly one '${want}'"
 }
 
+# want_absent <file> <substring>: no uncommented line in LINES may contain it.
+# want_once is positive-only, and for the ADR-20 bypass triggers the requirement is
+# the opposite one: the key must not be set at all, because for each of those seven
+# conditions it is ABSENCE that keeps the non-bypassing default.
+want_absent() {
+  local file="$1" want="$2" line
+  for line in "${LINES[@]}"; do
+    case "$line" in
+      *"$want"*)
+        fail "${file} line '${line}' sets '${want}', which makes containerd switch CRI pulls to the local puller and bypass the image verifier ENTIRELY, with nothing but one daemon-log warning to show for it (ADR-20; \`containerd config dump\` still reports use_local_image_pull = false)"
+        ;;
+    esac
+  done
+  echo "ok: ${file} does not set ${want}"
+}
+
+# (13) The ADR-20 image verifier, on the SHIPPED image. Owner and mode are in (2);
+# this adds what (2) cannot see: that nothing ELSE is in bin_dir, that the entry is
+# a regular file, that containerd's default bin_dir is not a usable landing site,
+# that the binary actually decides correctly when exec'd from this image, and that
+# every bundled ref is pinned so image GC cannot evict one whose re-pull this
+# verifier might refuse.
+check_image_verifier() {
+  local n bad out rc entry ref dig line cl hit nrefs lock_text
+  local -a cfg_lines
+
+  # (13a) exactly one entry, and a regular file. Not a symlink, and above all not
+  # a directory: containerd's os.ReadDir lists directories too and execs every
+  # entry it lists, and an exec that FAILS is returned as an error, which fails the
+  # pull rather than merely rejecting it -- one stray entry blocks every pull on
+  # the node, workloads included.
+  n="$(in_image /usr/bin/find "$IMAGE_VERIFIER_BIN_DIR" -mindepth 1 -maxdepth 1 -print | wc -l)" \
+    || fail "find failed in ${IMAGE_VERIFIER_BIN_DIR}"
+  if [ "$n" -ne 1 ]; then
+    in_image /usr/bin/find "$IMAGE_VERIFIER_BIN_DIR" -mindepth 1 -print >&2 || true
+    fail "${IMAGE_VERIFIER_BIN_DIR} holds ${n} entries, want exactly 1 (${IMAGE_VERIFIER}); containerd execs every entry it lists there, on every image pull"
+  fi
+  bad="$(in_image /usr/bin/find "$IMAGE_VERIFIER_BIN_DIR" -mindepth 1 -maxdepth 1 ! -type f -print)" \
+    || fail "find failed in ${IMAGE_VERIFIER_BIN_DIR}"
+  [ -z "$bad" ] || { printf '%s\n' "$bad" >&2; fail "the ${IMAGE_VERIFIER_BIN_DIR} entries above are not regular files; containerd would try to exec them anyway and a failed exec fails the pull"; }
+  echo "ok: ${IMAGE_VERIFIER_BIN_DIR} holds exactly one entry and it is a regular file"
+
+  # (13b) containerd's default bin_dir must not exist in the image.
+  if in_image /usr/bin/stat -c '%F' -- "$IMAGE_VERIFIER_DEFAULT_DIR" >/dev/null 2>&1; then
+    fail "${IMAGE_VERIFIER_DEFAULT_DIR} exists in the image. It is containerd's DEFAULT bin_dir and /opt is persistent and writable on Kairos, so an operator who replaces config.toml wholesale would turn it into a root-exec-on-every-pull hook. It must be absent, so that fallback hits a missing directory instead"
+  fi
+  echo "ok: ${IMAGE_VERIFIER_DEFAULT_DIR} (containerd's default bin_dir, on the persistent /opt) is absent"
+
+  # (13c) the exec cases. First the one every workload pull depends on: a
+  # reference images.lock does not carry is allowed, and says nothing (containerd
+  # discards an allow's output, so anything written there is noise no operator
+  # sees).
+  out="$(in_image "$IMAGE_VERIFIER" -name "$UNLISTED_REF" -digest "$UNPINNED_DIGEST" \
+    -stdin-media-type "$OCI_DESCRIPTOR_MEDIA_TYPE")" \
+    || fail "the verifier did not allow the unlisted ${UNLISTED_REF}: EVERY workload image pull on the node would be refused"
+  [ -z "$out" ] \
+    || fail "the verifier wrote '${out}' to stdout while ALLOWING ${UNLISTED_REF}"
+  echo "ok: the verifier allows the unlisted ${UNLISTED_REF}, silently"
+
+  # A variant that bundles nothing has no pinned reference to check, and its whole
+  # contract is allow-and-stay-silent. Asserting that explicitly, rather than
+  # skipping, is what makes the gate know which of the two images it was handed --
+  # and the branch is chosen by the bundle DIRECTORY, because a lock that moved or
+  # failed to ship would otherwise read as "nothing to enforce" and pass while the
+  # verifier fails open on every pull.
+  if in_image /usr/bin/stat -c '%F' -- "$BUNDLE_DIR" >/dev/null 2>&1; then
+    in_image /usr/bin/stat -c '%F' -- "$BUNDLE_LOCK" >/dev/null 2>&1 \
+      || fail "${BUNDLE_DIR} exists but ${BUNDLE_LOCK} does not: the verifier has nothing to enforce and fails OPEN on every pull"
+  fi
+  if ! entry="$(in_image /usr/bin/grep -m1 -e '"ref"' -- "$BUNDLE_LOCK" 2>/dev/null)"; then
+    out="$(in_image "$IMAGE_VERIFIER" -name registry.k8s.io/pause:3.10.2 -digest "$UNPINNED_DIGEST" \
+      -stdin-media-type "$OCI_DESCRIPTOR_MEDIA_TYPE")" \
+      || fail "${IMG} bundles no ${BUNDLE_LOCK}, so the verifier must allow every pull, but it refused one"
+    [ -z "$out" ] \
+      || fail "${IMG} bundles no ${BUNDLE_LOCK}, so the verifier must stay silent, but it wrote '${out}'"
+    echo "ok: ${IMG} bundles no ${BUNDLE_LOCK}; the verifier allows every pull, silently"
+    return 0
+  fi
+
+  # The first lock entry, parsed in bash so the host still needs only bash+docker.
+  # "manifestDigest" cannot be mistaken for "digest": the substring needs the
+  # opening quote.
+  local re='"ref"[[:space:]]*:[[:space:]]*"([^"]*)".*"digest"[[:space:]]*:[[:space:]]*"([^"]*)"'
+  [[ "$entry" =~ $re ]] \
+    || fail "could not read a ref and digest from the first entry of ${BUNDLE_LOCK}: ${entry}"
+  ref="${BASH_REMATCH[1]}"
+  dig="${BASH_REMATCH[2]}"
+  [[ "$ref" == */*:* ]] || fail "${BUNDLE_LOCK} entry has no <host>/<name>:<tag> ref: '${ref}'"
+  [[ "$dig" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "${BUNDLE_LOCK} entry for ${ref} has no canonical digest: '${dig}'"
+
+  # (13c-ii) THE load-bearing case: the shipped lock, at the shipped path, parsed
+  # by the shipped binary. A wrong lock path would leave a silent no-op that every
+  # other case here still passes.
+  out="$(in_image "$IMAGE_VERIFIER" -name "$ref" -digest "$dig" \
+    -stdin-media-type "$OCI_DESCRIPTOR_MEDIA_TYPE")" \
+    || fail "the verifier refused ${ref} at ${dig}, the digest ${BUNDLE_LOCK} attests: every control-plane pull on this node would be refused. Is ${BUNDLE_LOCK} where the verifier reads it?"
+  [ -z "$out" ] \
+    || fail "the verifier wrote '${out}' to stdout while ALLOWING the attested ${ref}"
+  echo "ok: the verifier allows ${ref} at the digest ${BUNDLE_LOCK} attests (${dig}), silently"
+
+  # (13c-iii) and refuses the same reference at a length-preserving digest the lock
+  # does not pin: exit exactly 1, with REFUSED on STDOUT (containerd reads the
+  # reason from stdout only). Exactly 1, because a 2 would mean a panic or a
+  # flag-parse exit, which this binary must never produce.
+  rc=0
+  out="$(in_image "$IMAGE_VERIFIER" -name "$ref" -digest "$UNPINNED_DIGEST" \
+    -stdin-media-type "$OCI_DESCRIPTOR_MEDIA_TYPE")" || rc=$?
+  [ "$rc" -eq 1 ] \
+    || fail "the verifier exited ${rc} for ${ref} at a digest ${BUNDLE_LOCK} does not pin, want exactly 1 (stdout: '${out}')"
+  case "$out" in
+    *REFUSED*) : ;;
+    *) fail "the verifier refused ${ref} but its stdout reason does not say REFUSED: '${out}'" ;;
+  esac
+  echo "ok: the verifier refuses ${ref} at an unpinned digest, exit 1, REFUSED on stdout"
+
+  # (13d) every bundled ref is pinned in the shipped config (the ADR-20 ordering
+  # condition): if the kubelet's image GC could evict a bundled image, a re-pull
+  # this verifier then refuses would leave that component unable to restart with no
+  # local recovery path. sandbox_image counts -- the migration turns it into
+  # pinned_images["sandbox"].
+  lock_text="$(in_image /usr/bin/cat -- "$BUNDLE_LOCK")" || fail "could not read ${BUNDLE_LOCK}"
+  read_lines "$CONTAINERD_CONFIG"
+  cfg_lines=("${LINES[@]}")
+  local ref_re='"ref"[[:space:]]*:[[:space:]]*"([^"]*)"'
+  nrefs=0
+  while IFS= read -r line; do
+    [[ "$line" =~ $ref_re ]] || continue
+    ref="${BASH_REMATCH[1]}"
+    nrefs=$((nrefs + 1))
+    hit=""
+    for cl in "${cfg_lines[@]}"; do
+      case "$cl" in
+        bundled-*"= \"${ref}\"" | "sandbox_image = \"${ref}\"") hit=1; break ;;
+      esac
+    done
+    [ -n "$hit" ] \
+      || fail "${ref} is bundled but not pinned in ${CONTAINERD_CONFIG}: kubelet image GC could evict it, and a re-pull the image verifier refuses would then leave it unrecoverable on this node (ADR-20)"
+  done <<< "$lock_text"
+  [ "$nrefs" -gt 0 ] || fail "${BUNDLE_LOCK} lists no image ref"
+  echo "ok: all ${nrefs} refs in ${BUNDLE_LOCK} are pinned in ${CONTAINERD_CONFIG}"
+}
+
 # (10)-(12) The ADR-19 U2 unit layout. This is the whole of --units-only, so it
 # repeats the owner/mode and byte-identity rules for the units rather than leaning
 # on the arrays the full run checks.
@@ -481,6 +708,9 @@ read_lines "$CONTAINERD_CONFIG"
 for want in "${CONTAINERD_CONFIG_LINES[@]}"; do
   want_once "$CONTAINERD_CONFIG" "$want"
 done
+for want in "${CONTAINERD_CONFIG_ABSENT[@]}"; do
+  want_absent "$CONTAINERD_CONFIG" "$want"
+done
 
 # (8)
 for dir in "${EMPTY_EXEC_DIRS[@]}"; do
@@ -549,3 +779,7 @@ done
 for entry in "${CLOSED_NAMES[@]}"; do
   echo "ok: ${entry%%=*} is not in the image and is closed by ${entry#*=}"
 done
+
+# (13) The ADR-20 image verifier. Last, because it execs the image's own binary a
+# few times and reads the containerd config again.
+check_image_verifier

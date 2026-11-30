@@ -10,6 +10,11 @@ import (
 	"strings"
 )
 
+// lockFileName is the bundle's lock file. It lives here, in an untagged
+// file, rather than beside the linux-only walk, so LockPath can be derived
+// from it without giving the non-linux build an undefined symbol.
+const lockFileName = "images.lock"
+
 // Bounds on images.lock itself (ADR-16-A2 O-4).
 const (
 	// maxLockSize bounds the whole lock file.

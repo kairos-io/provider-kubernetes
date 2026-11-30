@@ -45,7 +45,6 @@ const (
 	imagesDirName      = "images"
 	providersDirName   = "providers"
 	providerBinaryName = "agent-provider-kubernetes"
-	lockFileName       = "images.lock"
 )
 
 // linuxBundle is preparedBundle's production (and test-seam) implementation:
