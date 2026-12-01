@@ -417,10 +417,12 @@ kept, does not fail the unit, and shows up only in `overrides=`:
 The migration never logs the content, size or hash of a file it keeps - a unit file
 can carry proxy credentials in an `Environment=` line.
 
-Lines like `unit-migrate: override "/etc/systemd/system/kubelet.service.d/20-local.conf"`
+Lines like `unit-migrate: override "/etc/systemd/system/kubelet.service.d"`
 are **advisory**: they list overrides of these units that remain in a directory that
-outranks `/usr/lib/systemd/system`. Nothing is done about them; drop-ins there are
-the supported way to customize the units.
+outranks `/usr/lib/systemd/system`. The line names the unit file or the `<unit>.d`
+drop-in directory, not the files inside it. Nothing is done about them; drop-ins there
+are the supported way to customize the units. To see which drop-in files are active,
+run `systemctl cat kubelet.service`.
 
 To fix a `kept-modified`:
 
