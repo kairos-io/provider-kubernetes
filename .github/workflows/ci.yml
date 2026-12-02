@@ -347,8 +347,17 @@ jobs:
           want="$(docker run --rm --entrypoint /usr/bin/kubeadm "$img" \
             config images list --kubernetes-version "${{ steps.ver.outputs.k8s }}" \
             --image-repository registry.k8s.io | grep -E '/pause:[0-9]')"
+          # Scope the match to the sandbox_image ASSIGNMENT. A bare grep over the
+          # whole file matches twice as of ADR-20: pinned_images carries the same
+          # pause ref (generated from images.lock at build time), so an unscoped
+          # -oE returns two identical lines and fails this comparison while
+          # nothing is actually wrong. Two sandbox_image lines would still yield
+          # two and still fail, which is correct -- a duplicated key is a real
+          # problem. The build-time assert in the Dockerfile (the kubeadm-derived
+          # rewrite plus its own grep -q) is the primary gate; this is the check
+          # on the shipped artifact.
           got="$(docker run --rm --entrypoint sh "$img" -c \
-            "grep -oE 'registry.k8s.io/pause:[0-9.]+' /etc/containerd/config.toml")"
+            "grep -E '^[[:space:]]*sandbox_image[[:space:]]*=' /etc/containerd/config.toml | grep -oE 'registry.k8s.io/pause:[0-9.]+'")"
           echo "kubeadm pause: ${want}; containerd sandbox_image: ${got}"
           [ "$got" = "$want" ] || { echo "pause mismatch (C4): containerd ${got} != kubeadm ${want}" >&2; exit 1; }
           echo "OK: sandbox_image is version-matched to kubeadm"
