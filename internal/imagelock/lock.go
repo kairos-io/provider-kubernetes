@@ -1,4 +1,4 @@
-package imageimport
+package imagelock
 
 import (
 	"bytes"
@@ -27,8 +27,8 @@ const (
 	maxLockEntries = 32
 )
 
-// lockImage is one images.lock entry.
-type lockImage struct {
+// Image is one images.lock entry.
+type Image struct {
 	Ref string `json:"ref"`
 	// Digest is the cosign-verified INDEX (multi-platform) digest.
 	Digest string `json:"digest"`
@@ -44,20 +44,22 @@ type lockImage struct {
 	VerifyReason   string `json:"verifyReason"`
 }
 
-// lockVerifiedBy is the cosign identity that verified the bundle's images.
-type lockVerifiedBy struct {
+// VerifiedBy is the cosign identity that verified the bundle's images. Callers
+// that surface lock content (pod events, status) must not hand these fields
+// on: Pin deliberately omits them.
+type VerifiedBy struct {
 	Identity string `json:"identity"`
 	Issuer   string `json:"issuer"`
 }
 
-// lock is images.lock's full document shape, exactly as build/bundle-images.sh
+// Lock is images.lock's full document shape, exactly as build/bundle-images.sh
 // writes it (see its final printf block). Field order here does not matter for
 // decoding; renderLock fixes the canonical byte order.
-type lock struct {
-	KubernetesVersion string         `json:"kubernetesVersion"`
-	ImageRepository   string         `json:"imageRepository"`
-	VerifiedBy        lockVerifiedBy `json:"verifiedBy"`
-	Images            []lockImage    `json:"images"`
+type Lock struct {
+	KubernetesVersion string     `json:"kubernetesVersion"`
+	ImageRepository   string     `json:"imageRepository"`
+	VerifiedBy        VerifiedBy `json:"verifiedBy"`
+	Images            []Image    `json:"images"`
 }
 
 var (
@@ -86,28 +88,28 @@ var (
 // failure is reported as a single, non-specific error: the caller reports it
 // under the closed "lock-invalid" reason (ADR-16-A2 never distinguishes
 // finer-grained lock reasons than that).
-func ParseLock(data []byte) (lock, error) {
+func ParseLock(data []byte) (Lock, error) {
 	if len(data) < minLockFileSize || len(data) > maxLockSize {
-		return lock{}, fmt.Errorf("lock is %d byte(s), want %d..%d", len(data), minLockFileSize, maxLockSize)
+		return Lock{}, fmt.Errorf("lock is %d byte(s), want %d..%d", len(data), minLockFileSize, maxLockSize)
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	var l lock
+	var l Lock
 	if err := dec.Decode(&l); err != nil {
-		return lock{}, fmt.Errorf("decode: %w", err)
+		return Lock{}, fmt.Errorf("decode: %w", err)
 	}
 	if dec.More() {
-		return lock{}, errors.New("trailing data after the JSON value")
+		return Lock{}, errors.New("trailing data after the JSON value")
 	}
 
 	if err := validateLockValues(l); err != nil {
-		return lock{}, err
+		return Lock{}, err
 	}
 
 	rendered := renderLock(l)
 	if !bytes.Equal(rendered, data) {
-		return lock{}, errors.New("lock is not the canonical byte-for-byte rendering " +
+		return Lock{}, errors.New("lock is not the canonical byte-for-byte rendering " +
 			"(whitespace, key order/casing, escapes, or duplicate/extra content)")
 	}
 
@@ -117,7 +119,7 @@ func ParseLock(data []byte) (lock, error) {
 // validateLockValues checks every semantic rule ParseLock's byte-equality
 // check cannot: bounds, regex shapes, cross-field consistency, and
 // uniqueness.
-func validateLockValues(l lock) error {
+func validateLockValues(l Lock) error {
 	if n := len(l.Images); n < minLockEntries || n > maxLockEntries {
 		return fmt.Errorf("images has %d entries, want %d..%d", n, minLockEntries, maxLockEntries)
 	}
@@ -203,7 +205,7 @@ func tarballForRef(ref string) string {
 // build/bundle-images.sh's final printf block writes (LF only, this exact
 // indentation and key order, no trailing whitespace). ParseLock requires
 // byte-for-byte equality against this output.
-func renderLock(l lock) []byte {
+func renderLock(l Lock) []byte {
 	var b bytes.Buffer
 	b.WriteString("{\n")
 	b.WriteString("  \"kubernetesVersion\": " + jsonString(l.KubernetesVersion) + ",\n")

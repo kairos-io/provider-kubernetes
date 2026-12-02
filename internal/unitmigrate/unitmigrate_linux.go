@@ -16,7 +16,7 @@ import (
 	"github.com/kairos-io/provider-kubernetes/internal/kubeadm"
 )
 
-// Package-private seams (mirrors internal/imageimport/bundle_linux.go): rootPath
+// Package-private seams (mirrors internal/imagelock/walk_linux.go): rootPath
 // is always "/" in production -- there is no runtime override anywhere in the
 // exported API; tests point it at a temp directory tree. expectedOwnerUID is
 // always 0 (root) in production; tests set it to their own uid, since an
@@ -65,7 +65,7 @@ const (
 )
 
 // openDirNoFollow opens name under parentFd as a directory, refusing to
-// follow a symlink (mirrors internal/imageimport/bundle_linux.go's helper of
+// follow a symlink (mirrors internal/imagelock/walk_linux.go's helper of
 // the same name; duplicated here rather than imported because it is
 // unexported in that package and this task's scope is internal/unitmigrate
 // only). Security review 2026-09-17: duplication ACCEPTED as written (the

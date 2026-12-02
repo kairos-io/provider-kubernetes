@@ -16,7 +16,7 @@ import (
 )
 
 // setSeams points rootPath/expectedOwnerUID at root/uid and restores the
-// previous values on cleanup (mirrors internal/imageimport/bundle_linux_test.go
+// previous values on cleanup (mirrors internal/imagelock/walk_linux_test.go
 // and internal/unitmigrate/unitmigrate_linux_test.go's seam pattern exactly).
 // These tests never run in parallel with each other (no t.Parallel()): the
 // seams are package-global.
@@ -29,7 +29,7 @@ func setSeams(t *testing.T, root string, uid int) {
 
 // newValidRoot builds a fresh "/usr/local" tree (without "cloud-config") under
 // a temp directory, owned by the test's own uid, and points the walk seams at
-// it. Mirrors internal/imageimport/bundle_linux_test.go's newValidTree.
+// it. Mirrors internal/imagelock/walk_linux_test.go's newValidTree.
 func newValidRoot(t *testing.T) (root, localDir string) {
 	t.Helper()
 	root = t.TempDir()
@@ -148,7 +148,7 @@ func TestEnsureMissingLocalReportedNotWithheld(t *testing.T) {
 }
 
 // TestEnsureNonRootOwnedLocalRefused is S-D3-2's "non-root-owned local" case.
-// Mirrors internal/imageimport/bundle_linux_test.go's TestWalkBundleWrongOwner:
+// Mirrors internal/imagelock/walk_linux_test.go's TestWalkBundleWrongOwner:
 // build a fully valid tree at the test's own uid, then point expectedOwnerUID
 // at a uid nothing in the tree has, so the "owned by uid 0 (expectedOwnerUID
 // in production)" check fails. This is an ancestor that EXISTS but fails the

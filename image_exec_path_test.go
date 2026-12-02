@@ -40,7 +40,7 @@ import (
 	"testing"
 
 	"github.com/kairos-io/provider-kubernetes/internal/hostexec"
-	"github.com/kairos-io/provider-kubernetes/internal/imageimport"
+	"github.com/kairos-io/provider-kubernetes/internal/imagelock"
 	"github.com/kairos-io/provider-kubernetes/internal/imageverifier"
 )
 
@@ -680,19 +680,19 @@ func TestImageVerifierIsInstalledNotAbsent(t *testing.T) {
 // checks -- would not fail loudly: an unreadable lock is a FAIL-OPEN allow, i.e. a
 // silent no-op control that every other test still passes.
 func TestImageVerifierReadsTheBundledLock(t *testing.T) {
-	if want := hostexec.BundleDir + "/images.lock"; imageimport.LockPath != want {
-		t.Fatalf("imageimport.LockPath = %q, want %q", imageimport.LockPath, want)
+	if want := hostexec.BundleDir + "/images.lock"; imagelock.LockPath != want {
+		t.Fatalf("imagelock.LockPath = %q, want %q", imagelock.LockPath, want)
 	}
-	if !path.IsAbs(imageimport.LockPath) || path.Clean(imageimport.LockPath) != imageimport.LockPath {
-		t.Fatalf("imageimport.LockPath %q is not a clean absolute path", imageimport.LockPath)
+	if !path.IsAbs(imagelock.LockPath) || path.Clean(imagelock.LockPath) != imagelock.LockPath {
+		t.Fatalf("imagelock.LockPath %q is not a clean absolute path", imagelock.LockPath)
 	}
 
 	gateLock, err := bashScalar(readBuildFile(t, imageGateScript), "BUNDLE_LOCK")
 	if err != nil {
 		t.Fatalf("%s: %v", imageGateScript, err)
 	}
-	if gateLock != imageimport.LockPath {
+	if gateLock != imagelock.LockPath {
 		t.Errorf("%s checks the verifier against %q but it reads %q; the gate would pass while the control is a no-op",
-			imageGateScript, gateLock, imageimport.LockPath)
+			imageGateScript, gateLock, imagelock.LockPath)
 	}
 }

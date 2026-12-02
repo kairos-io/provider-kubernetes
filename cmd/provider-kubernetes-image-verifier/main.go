@@ -29,14 +29,14 @@
 // no network socket other than the local syslog datagram, never execs, and
 // writes no files.
 //
-// One honest caveat, because the obvious claim ("it logs nothing") is false:
-// the shared hardened lock read in internal/imageimport can emit a single
-// logrus warning to stderr -- the D-1 waiver for a read-only root whose mode
-// is group/other-writable, which is what a UKI node's tmpfs root looks like.
-// containerd discards an exit-0 process's stderr entirely, so it cannot affect
-// a verdict, but it does mean this binary links a logging library it should
-// not need. ADR-20 H1 tracks extracting the walk into a leaf package so this
-// goes away.
+// It also logs nothing of its own: the shared hardened lock read lives in the
+// leaf package internal/imagelock, which has no logging dependency. The one
+// diagnostic that walk can produce -- the D-1 waiver for a read-only root whose
+// mode is group/other-writable, which is what a UKI node's tmpfs root looks
+// like -- is returned as data and ignored here; only the boot importer turns it
+// into a journal line, once per boot. A test pins this binary's dependency
+// closure to an allow-list, so the importer, os/exec and archive/tar cannot
+// creep back in.
 package main
 
 import (
@@ -47,7 +47,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/kairos-io/provider-kubernetes/internal/imageimport"
+	"github.com/kairos-io/provider-kubernetes/internal/imagelock"
 	"github.com/kairos-io/provider-kubernetes/internal/imageverifier"
 	"github.com/kairos-io/provider-kubernetes/version"
 )
@@ -88,7 +88,7 @@ func main() {
 	// code. run stops the timer itself the moment a refusal is decided.
 
 	os.Exit(guard(notify, func() int {
-		return run(os.Args[1:], os.Stdout, imageimport.LoadPins, notify, func() { watchdog.Stop() })
+		return run(os.Args[1:], os.Stdout, imagelock.LoadPins, notify, func() { watchdog.Stop() })
 	}))
 }
 
@@ -115,7 +115,7 @@ func guard(notify func(string), fn func() int) (code int) {
 // containerd's own per_verifier_timeout remains the outer bound, and its kill
 // is fail-CLOSED, i.e. the same direction as the verdict, so disarming our own
 // timer costs nothing.
-func run(args []string, stdout io.Writer, load func() ([]imageimport.Pin, error),
+func run(args []string, stdout io.Writer, load func() ([]imagelock.Pin, error),
 	notify func(string), settled func()) int {
 	name, digest, fault := imageverifier.ParseArgs(args)
 	if fault != "" {
@@ -131,13 +131,13 @@ func run(args []string, stdout io.Writer, load func() ([]imageimport.Pin, error)
 
 	pins, err := load()
 	if err != nil {
-		if errors.Is(err, imageimport.ErrNotBundled) {
+		if errors.Is(err, imagelock.ErrNotBundled) {
 			// A legitimate image variant that bundled nothing. Staying silent
 			// matters: this path would otherwise emit one datagram per pull,
 			// forever, on a perfectly valid configuration.
 			return exitAllow
 		}
-		notify("cannot read " + imageimport.LockPath + " (" + err.Error() + "); allowing the pull")
+		notify("cannot read " + imagelock.LockPath + " (" + err.Error() + "); allowing the pull")
 		return exitAllow
 	}
 
@@ -153,7 +153,7 @@ func run(args []string, stdout io.Writer, load func() ([]imageimport.Pin, error)
 	}
 	policy, err := imageverifier.Pins(entries)
 	if err != nil {
-		notify("unusable pins in " + imageimport.LockPath + " (" + err.Error() + "); allowing the pull")
+		notify("unusable pins in " + imagelock.LockPath + " (" + err.Error() + "); allowing the pull")
 		return exitAllow
 	}
 

@@ -1,6 +1,6 @@
 //go:build linux
 
-package imageimport
+package imagelock
 
 import (
 	"errors"
@@ -14,6 +14,13 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+)
+
+// Size bands the importer passes to OpenTarball; the importer owns the real
+// constants, these only mirror them for the walk tests.
+const (
+	testMinTarball = 2560
+	testMaxTarball = 1 << 30
 )
 
 // treePaths names every path in a valid test tree (ADR-16-A2 O-3).
@@ -64,7 +71,7 @@ func newValidTree(t *testing.T) treePaths {
 	if err := os.WriteFile(tp.lockFile, []byte(`{"lock":"placeholder"}`), 0o644); err != nil {
 		t.Fatalf("write lock: %v", err)
 	}
-	if err := os.WriteFile(tp.tarball, []byte(strings.Repeat("x", minTarballSize)), 0o644); err != nil {
+	if err := os.WriteFile(tp.tarball, []byte(strings.Repeat("x", testMinTarball)), 0o644); err != nil {
 		t.Fatalf("write tarball: %v", err)
 	}
 
@@ -109,7 +116,7 @@ func withDeviceOverride(t *testing.T, pathSuffix string, devOverride uint64) {
 // falls through to the real statfsReadOnly, so this never masks a genuine
 // read-only/writable result on paths the test does not care about. This is
 // the readOnlyOverride seam: package-private, default nil, never settable
-// from imageimport's exported API (same style as fstatFn/rootPath/
+// from the exported API (same style as fstatFn/rootPath/
 // expectedOwnerUID).
 func withReadOnlyOverride(t *testing.T, pathSuffix string, ro bool) {
 	t.Helper()
@@ -125,9 +132,9 @@ func withReadOnlyOverride(t *testing.T, pathSuffix string, ro bool) {
 func TestWalkBundleAcceptsValidTree(t *testing.T) {
 	tp := newValidTree(t)
 
-	b, err := walkBundle()
+	b, err := Walk()
 	if err != nil {
-		t.Fatalf("walkBundle: %v", err)
+		t.Fatalf("Walk: %v", err)
 	}
 	defer b.Close()
 
@@ -135,13 +142,13 @@ func TestWalkBundleAcceptsValidTree(t *testing.T) {
 		t.Errorf("LockData() = %q", b.LockData())
 	}
 
-	f, reason, detail := b.OpenTarball("example.tar", minTarballSize, maxTarballSize, ReasonMissing)
+	f, reason, detail := b.OpenTarball("example.tar", testMinTarball, testMaxTarball, ReasonMissing)
 	if reason != "" {
 		t.Fatalf("OpenTarball: reason=%s detail=%s", reason, detail)
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.Size() != minTarballSize {
+	if err != nil || info.Size() != testMinTarball {
 		t.Errorf("OpenTarball returned unexpected file: size=%d err=%v", info.Size(), err)
 	}
 	off, err := f.Seek(0, io.SeekCurrent)
@@ -158,9 +165,9 @@ func TestWalkBundleMissingProviderDirIsNotBundled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := walkBundle()
-	if !errors.Is(err, errNotBundled) {
-		t.Fatalf("err = %v, want errNotBundled", err)
+	_, err := Walk()
+	if !errors.Is(err, ErrNotBundled) {
+		t.Fatalf("err = %v, want ErrNotBundled", err)
 	}
 }
 
@@ -170,8 +177,8 @@ func TestWalkBundleMissingImagesDirIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := walkBundle()
-	if errors.Is(err, errNotBundled) {
+	_, err := Walk()
+	if errors.Is(err, ErrNotBundled) {
 		t.Fatal("missing images dir (parent provider-kubernetes present) must be refused, not not-bundled")
 	}
 	var be *bundleError
@@ -211,7 +218,7 @@ func TestWalkBundleSymlinkAtEachDirComponent(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			_, err := walkBundle()
+			_, err := Walk()
 			var be *bundleError
 			if !errors.As(err, &be) || be.reason != c.wantReason {
 				t.Fatalf("err = %v, want a %s bundleError", err, c.wantReason)
@@ -232,7 +239,7 @@ func TestWalkBundleSymlinkAtEachDirComponent(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, err := walkBundle()
+		_, err := Walk()
 		var be *bundleError
 		if !errors.As(err, &be) || be.reason != ReasonAnchorUnsafe {
 			t.Fatalf("err = %v, want an anchor-unsafe bundleError", err)
@@ -252,7 +259,7 @@ func TestWalkBundleSymlinkAtEachDirComponent(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, err := walkBundle()
+		_, err := Walk()
 		var be *bundleError
 		if !errors.As(err, &be) || be.reason != ReasonSymlink {
 			t.Fatalf("err = %v, want a symlink bundleError", err)
@@ -269,7 +276,7 @@ func TestWalkBundleNonDirectoryComponent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := walkBundle()
+	_, err := Walk()
 	var be *bundleError
 	if !errors.As(err, &be) || be.reason != ReasonDirUnsafe {
 		t.Fatalf("err = %v, want a dir-unsafe bundleError", err)
@@ -280,7 +287,7 @@ func TestWalkBundleWrongOwner(t *testing.T) {
 	tp := newValidTree(t)
 	setSeams(t, tp.root, os.Getuid()+12345) // no real file matches this uid
 
-	_, err := walkBundle()
+	_, err := Walk()
 	var be *bundleError
 	if !errors.As(err, &be) || be.reason != ReasonDirUnsafe {
 		t.Fatalf("err = %v, want a dir-unsafe bundleError (owner)", err)
@@ -297,7 +304,7 @@ func TestWalkBundleGroupOtherWritableDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := walkBundle()
+	_, err := Walk()
 	var be *bundleError
 	if !errors.As(err, &be) || be.reason != ReasonDirUnsafe {
 		t.Fatalf("err = %v, want a dir-unsafe bundleError (mode)", err)
@@ -308,7 +315,7 @@ func TestWalkBundleGroupOtherWritableDir(t *testing.T) {
 // SAME group/other-writable directory is ACCEPTED when fstatfs on that same
 // dirfd reports ST_RDONLY (simulated via readOnlyOverride, since an
 // unprivileged test cannot mount anything read-only) -- reproducing a UKI
-// node's read-only tmpfs "/" at mode 1777. The waiver must also be logged.
+// node's read-only tmpfs "/" at mode 1777. The waiver must also be reported as a note (the walk never logs).
 func TestWalkBundleGroupOtherWritableDirWaivedOnReadOnlyFS(t *testing.T) {
 	tp := newValidTree(t)
 	// 1777: sticky + rwxrwxrwx, exactly the UKI tmpfs "/" mode from the field
@@ -318,16 +325,17 @@ func TestWalkBundleGroupOtherWritableDirWaivedOnReadOnlyFS(t *testing.T) {
 		t.Fatal(err)
 	}
 	withReadOnlyOverride(t, "/images", true)
-	logs := captureLogs(t)
 
-	b, err := walkBundle()
+	b, err := Walk()
 	if err != nil {
-		t.Fatalf("walkBundle: %v, want the read-only waiver to accept a group/other-writable dir", err)
+		t.Fatalf("Walk: %v, want the read-only waiver to accept a group/other-writable dir", err)
 	}
 	defer b.Close()
 
-	if !strings.Contains(logs.joined(), "waived") {
-		t.Fatalf("logs = %q, want a waiver line for the group/other-writable dir", logs.joined())
+	notes := b.Notes()
+	if len(notes) != 1 || !strings.HasPrefix(notes[0], "waived group/other-writable check for ") ||
+		!strings.Contains(notes[0], "filesystem is read-only (mode 01777)") {
+		t.Fatalf("Notes() = %q, want exactly one waiver note for the group/other-writable dir", notes)
 	}
 }
 
@@ -349,17 +357,17 @@ func TestWalkBundleGroupOtherWritableDirReadOnlyDoesNotWaiveOtherChecks(t *testi
 		t.Cleanup(func() { readOnlyOverride = nil })
 		setSeams(t, tp.root, os.Getuid()+12345) // no real file matches this uid
 
-		_, err := walkBundle()
+		_, err := Walk()
 		var be *bundleError
 		if !errors.As(err, &be) || be.reason != ReasonDirUnsafe {
 			t.Fatalf("err = %v, want a dir-unsafe bundleError (owner), even on a read-only fs", err)
 		}
 	})
 
-	// checkDirSafe is only ever invoked (from walkBundle) on a fd opened with
+	// checkDirSafe is only ever invoked (from Walk) on a fd opened with
 	// O_DIRECTORY, which already refuses a non-directory at open() time (see
 	// TestWalkBundleNonDirectoryComponent) -- so checkDirSafe's own S_ISDIR
-	// branch cannot be exercised through walkBundle. Call it directly on a
+	// branch cannot be exercised through Walk. Call it directly on a
 	// regular-file fd, with the read-only waiver forced true for every fd, to
 	// prove the waiver (which lives strictly after the S_ISDIR check) cannot
 	// let a non-directory through.
@@ -377,7 +385,7 @@ func TestWalkBundleGroupOtherWritableDirReadOnlyDoesNotWaiveOtherChecks(t *testi
 		readOnlyOverride = func(int) bool { return true } // force "read-only" everywhere
 		t.Cleanup(func() { readOnlyOverride = nil })
 
-		ok, detail := checkDirSafe(fd, "not-a-dir")
+		ok, detail := checkDirSafe(fd, "not-a-dir", &walkNotes{})
 		if ok {
 			t.Fatalf("checkDirSafe accepted a non-directory even with the read-only waiver forced true (detail=%q)", detail)
 		}
@@ -391,12 +399,12 @@ func TestWalkBundleGroupOtherWritableDirReadOnlyDoesNotWaiveOtherChecks(t *testi
 		withReadOnlyOverride(t, "/images", true)
 		withDeviceOverride(t, "/example.tar", 0xDEADBEEF)
 
-		b, err := walkBundle()
+		b, err := Walk()
 		if err != nil {
-			t.Fatalf("walkBundle: %v (the dir waiver must still let the walk complete)", err)
+			t.Fatalf("Walk: %v (the dir waiver must still let the walk complete)", err)
 		}
 		defer b.Close()
-		f, reason, _ := b.OpenTarball("example.tar", minTarballSize, maxTarballSize, ReasonMissing)
+		f, reason, _ := b.OpenTarball("example.tar", testMinTarball, testMaxTarball, ReasonMissing)
 		if reason != ReasonDevice {
 			t.Fatalf("reason = %s, want device (f=%v), even on a read-only fs", reason, f)
 		}
@@ -415,7 +423,7 @@ func TestCheckDirSafeMessagePrints1777Not0777(t *testing.T) {
 	// No read-only override installed: the real (writable) temp filesystem
 	// keeps this refused, so the message is observable.
 
-	_, err := walkBundle()
+	_, err := Walk()
 	var be *bundleError
 	if !errors.As(err, &be) {
 		t.Fatalf("err = %v, want a bundleError", err)
@@ -435,13 +443,13 @@ func TestOpenTarballGroupOtherWritableFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	b, err := walkBundle()
+	b, err := Walk()
 	if err != nil {
-		t.Fatalf("walkBundle: %v", err)
+		t.Fatalf("Walk: %v", err)
 	}
 	defer b.Close()
 
-	f, reason, _ := b.OpenTarball("example.tar", minTarballSize, maxTarballSize, ReasonMissing)
+	f, reason, _ := b.OpenTarball("example.tar", testMinTarball, testMaxTarball, ReasonMissing)
 	if reason != ReasonMode {
 		t.Fatalf("reason = %s, want mode (f=%v)", reason, f)
 	}
@@ -456,13 +464,13 @@ func TestOpenTarballSetuidFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	b, err := walkBundle()
+	b, err := Walk()
 	if err != nil {
-		t.Fatalf("walkBundle: %v", err)
+		t.Fatalf("Walk: %v", err)
 	}
 	defer b.Close()
 
-	f, reason, _ := b.OpenTarball("example.tar", minTarballSize, maxTarballSize, ReasonMissing)
+	f, reason, _ := b.OpenTarball("example.tar", testMinTarball, testMaxTarball, ReasonMissing)
 	if reason != ReasonMode {
 		t.Fatalf("reason = %s, want mode (f=%v)", reason, f)
 	}
@@ -481,9 +489,9 @@ func TestOpenTarballFIFONeverHangs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	b, err := walkBundle()
+	b, err := Walk()
 	if err != nil {
-		t.Fatalf("walkBundle: %v", err)
+		t.Fatalf("Walk: %v", err)
 	}
 	defer b.Close()
 
@@ -491,7 +499,7 @@ func TestOpenTarballFIFONeverHangs(t *testing.T) {
 	var reason Reason
 	go func() {
 		defer close(done)
-		_, reason, _ = b.OpenTarball("example.tar", minTarballSize, maxTarballSize, ReasonMissing)
+		_, reason, _ = b.OpenTarball("example.tar", testMinTarball, testMaxTarball, ReasonMissing)
 	}()
 	select {
 	case <-done:
@@ -507,13 +515,13 @@ func TestOpenTarballDeviceMismatch(t *testing.T) {
 	tp := newValidTree(t)
 	withDeviceOverride(t, "/example.tar", 0xDEADBEEF)
 
-	b, err := walkBundle()
+	b, err := Walk()
 	if err != nil {
-		t.Fatalf("walkBundle: %v", err)
+		t.Fatalf("Walk: %v", err)
 	}
 	defer b.Close()
 
-	f, reason, _ := b.OpenTarball("example.tar", minTarballSize, maxTarballSize, ReasonMissing)
+	f, reason, _ := b.OpenTarball("example.tar", testMinTarball, testMaxTarball, ReasonMissing)
 	if reason != ReasonDevice {
 		t.Fatalf("reason = %s, want device (f=%v)", reason, f)
 	}
@@ -522,13 +530,13 @@ func TestOpenTarballDeviceMismatch(t *testing.T) {
 
 func TestOpenTarballSizeBounds(t *testing.T) {
 	tp := newValidTree(t)
-	b, err := walkBundle()
+	b, err := Walk()
 	if err != nil {
-		t.Fatalf("walkBundle: %v", err)
+		t.Fatalf("Walk: %v", err)
 	}
 	defer b.Close()
 
-	if f, reason, _ := b.OpenTarball("example.tar", minTarballSize+1, maxTarballSize, ReasonMissing); reason != ReasonSize {
+	if f, reason, _ := b.OpenTarball("example.tar", testMinTarball+1, testMaxTarball, ReasonMissing); reason != ReasonSize {
 		t.Fatalf("reason = %s, want size (f=%v)", reason, f)
 	}
 	_ = tp
@@ -536,13 +544,13 @@ func TestOpenTarballSizeBounds(t *testing.T) {
 
 func TestOpenTarballMissingIsReported(t *testing.T) {
 	newValidTree(t)
-	b, err := walkBundle()
+	b, err := Walk()
 	if err != nil {
-		t.Fatalf("walkBundle: %v", err)
+		t.Fatalf("Walk: %v", err)
 	}
 	defer b.Close()
 
-	if f, reason, _ := b.OpenTarball("does-not-exist.tar", minTarballSize, maxTarballSize, ReasonMissing); reason != ReasonMissing {
+	if f, reason, _ := b.OpenTarball("does-not-exist.tar", testMinTarball, testMaxTarball, ReasonMissing); reason != ReasonMissing {
 		t.Fatalf("reason = %s, want missing (f=%v)", reason, f)
 	}
 }
@@ -550,13 +558,13 @@ func TestOpenTarballMissingIsReported(t *testing.T) {
 func TestUnlistedNamesAreReportedButNeverOpened(t *testing.T) {
 	tp := newValidTree(t)
 	extra := filepath.Join(tp.imagesDir, "evil.tar")
-	if err := os.WriteFile(extra, []byte(strings.Repeat("y", minTarballSize)), 0o644); err != nil {
+	if err := os.WriteFile(extra, []byte(strings.Repeat("y", testMinTarball)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	b, err := walkBundle()
+	b, err := Walk()
 	if err != nil {
-		t.Fatalf("walkBundle: %v", err)
+		t.Fatalf("Walk: %v", err)
 	}
 	defer b.Close()
 

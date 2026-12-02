@@ -1,6 +1,6 @@
 //go:build linux
 
-package imageimport
+package imagelock
 
 import (
 	"errors"
@@ -8,11 +8,10 @@ import (
 	"io"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 )
 
-// Path components of the walk (ADR-16-A2 decision 3). rootPath is a
+// Seams of the walk (ADR-16-A2 decision 3). rootPath is a
 // package-private seam: production always walks from "/" (there is no
 // runtime override anywhere in the exported API); tests set it to a temp
 // directory tree.
@@ -47,7 +46,25 @@ const (
 	providerBinaryName = "agent-provider-kubernetes"
 )
 
-// linuxBundle is preparedBundle's production (and test-seam) implementation:
+// maxWalkNotes caps walkNotes so a future loop cannot grow it unbounded.
+const maxWalkNotes = 8
+
+// walkNotes collects the non-fatal observations one walk makes (today only the
+// D-1 waiver). It is threaded through the walk by pointer to a per-walk VALUE,
+// never a package global, so two walks cannot interleave their notes.
+type walkNotes struct {
+	notes []string
+}
+
+// add records note, dropping it once maxWalkNotes are held.
+func (w *walkNotes) add(note string) {
+	if len(w.notes) >= maxWalkNotes {
+		return
+	}
+	w.notes = append(w.notes, note)
+}
+
+// linuxBundle is Bundle's production (and test-seam) implementation:
 // an open, checked images directory fd plus the facts gathered once for the
 // whole bundle.
 type linuxBundle struct {
@@ -55,10 +72,12 @@ type linuxBundle struct {
 	anchorDev uint64
 	readOnly  bool
 	lockData  []byte
+	notes     []string
 }
 
 func (b *linuxBundle) LockData() []byte { return b.lockData }
 func (b *linuxBundle) ReadOnly() bool   { return b.readOnly }
+func (b *linuxBundle) Notes() []string  { return b.notes }
 func (b *linuxBundle) Close()           { _ = unix.Close(b.imagesFd) }
 
 func (b *linuxBundle) OpenTarball(name string, minSize, maxSize int64, missingReason Reason) (*os.File, Reason, string) {
@@ -69,21 +88,26 @@ func (b *linuxBundle) Unlisted(lockedNames map[string]bool) []string {
 	return listUnlisted(b.imagesFd, lockedNames)
 }
 
-// walkBundle performs ADR-16-A2 decision 3's no-follow walk from rootPath: it
+// Walk performs ADR-16-A2 decision 3's no-follow walk from rootPath: it
 // opens (and owner/mode-checks) "/", "system", "provider-kubernetes" and
 // "images" in turn; separately walks "system/providers/<providerBinaryName>"
 // as the device anchor; opens and checks images.lock; and lists the images
-// dir's unlisted entries. It returns errNotBundled ONLY when
+// dir's unlisted entries. It returns ErrNotBundled ONLY when
 // "provider-kubernetes" itself is ENOENT under "system" -- anything
-// missing/unsafe below that point is a *bundleError (a whole-bundle
-// refusal).
-func walkBundle() (preparedBundle, error) {
+// missing/unsafe below that point is a refusal (see Refusal), never
+// ErrNotBundled: a bundle directory that exists but lacks its lock is a
+// different condition from no bundle at all, and must stay distinguishable.
+//
+// Walk never logs. The D-1 read-only-root waiver is returned as data through
+// the Bundle's Notes.
+func Walk() (Bundle, error) {
+	notes := &walkNotes{}
 	rootFd, err := unix.Open(rootPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, &bundleError{ReasonDirUnsafe, fmt.Sprintf("open %q: %v", rootPath, err)}
 	}
 	defer func() { _ = unix.Close(rootFd) }()
-	if ok, detail := checkDirSafe(rootFd, rootPath); !ok {
+	if ok, detail := checkDirSafe(rootFd, rootPath, notes); !ok {
 		return nil, &bundleError{ReasonDirUnsafe, detail}
 	}
 
@@ -92,11 +116,11 @@ func walkBundle() (preparedBundle, error) {
 		return nil, &bundleError{ReasonDirUnsafe, fmt.Sprintf("open %q: %v", systemDirName, err)}
 	}
 	defer func() { _ = unix.Close(systemFd) }()
-	if ok, detail := checkDirSafe(systemFd, systemDirName); !ok {
+	if ok, detail := checkDirSafe(systemFd, systemDirName, notes); !ok {
 		return nil, &bundleError{ReasonDirUnsafe, detail}
 	}
 
-	anchorDev, aErr := anchorDevice(systemFd)
+	anchorDev, aErr := anchorDevice(systemFd, notes)
 	if aErr != nil {
 		return nil, aErr
 	}
@@ -104,12 +128,12 @@ func walkBundle() (preparedBundle, error) {
 	providerFd, err := openDirNoFollow(systemFd, providerDirName)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return nil, errNotBundled
+			return nil, ErrNotBundled
 		}
 		return nil, &bundleError{ReasonDirUnsafe, fmt.Sprintf("open %q: %v", providerDirName, err)}
 	}
 	defer func() { _ = unix.Close(providerFd) }()
-	if ok, detail := checkDirSafe(providerFd, providerDirName); !ok {
+	if ok, detail := checkDirSafe(providerFd, providerDirName, notes); !ok {
 		return nil, &bundleError{ReasonDirUnsafe, detail}
 	}
 
@@ -123,7 +147,7 @@ func walkBundle() (preparedBundle, error) {
 			_ = unix.Close(imagesFd)
 		}
 	}()
-	if dirOK, detail := checkDirSafe(imagesFd, imagesDirName); !dirOK {
+	if dirOK, detail := checkDirSafe(imagesFd, imagesDirName, notes); !dirOK {
 		return nil, &bundleError{ReasonDirUnsafe, detail}
 	}
 
@@ -142,7 +166,7 @@ func walkBundle() (preparedBundle, error) {
 	}
 
 	ok = true
-	return &linuxBundle{imagesFd: imagesFd, anchorDev: anchorDev, readOnly: readOnly, lockData: lockData}, nil
+	return &linuxBundle{imagesFd: imagesFd, anchorDev: anchorDev, readOnly: readOnly, lockData: lockData, notes: notes.notes}, nil
 }
 
 // anchorDevice walks system/providers/<providerBinaryName> with the same
@@ -150,13 +174,24 @@ func walkBundle() (preparedBundle, error) {
 // st_dev. Every failure here is ReasonAnchorUnsafe (as opposed to
 // ReasonDirUnsafe for the main bundle-dir walk): it names a distinct problem
 // space (the device anchor itself), not the bundle being imported.
-func anchorDevice(systemFd int) (uint64, error) {
+//
+// This is the SINGLE edit point for H3 (ADR-20 backlog: re-anchoring st_dev on
+// /proc/self/exe instead of the providers binary). H3 must preserve every O-3
+// rule applied here, ReasonAnchorUnsafe, and an anchor file that lives in the
+// SAME image as the bundle. Hazard for H3's author: on the verifier path
+// /proc/self/exe is under /usr/lib, on the import path it is
+// /system/providers/agent-provider-kubernetes, and BundleDir is under /system;
+// if those are different filesystems, a /proc/self/exe anchor makes the device
+// check refuse every lock read, and because the verifier fails OPEN that turns
+// the control silently off. It needs an st_dev measurement on both UKI and
+// non-UKI images first. Do not add an indirection for it before then.
+func anchorDevice(systemFd int, notes *walkNotes) (uint64, error) {
 	providersFd, err := openDirNoFollow(systemFd, providersDirName)
 	if err != nil {
 		return 0, &bundleError{ReasonAnchorUnsafe, fmt.Sprintf("open %q: %v", providersDirName, err)}
 	}
 	defer func() { _ = unix.Close(providersFd) }()
-	if ok, detail := checkDirSafe(providersFd, providersDirName); !ok {
+	if ok, detail := checkDirSafe(providersFd, providersDirName, notes); !ok {
 		return 0, &bundleError{ReasonAnchorUnsafe, detail}
 	}
 
@@ -204,7 +239,15 @@ func openDirNoFollow(parentFd int, name string) (int, error) {
 // entirely, so they cannot be reached by, or short-circuited by, this
 // waiver -- a non-directory, wrong-owner, wrong-device or setuid/setgid
 // entry is refused exactly as before regardless of read-only status.
-func checkDirSafe(fd int, label string) (ok bool, detail string) {
+//
+// The waiver is not logged here: it is recorded in notes and surfaced as data
+// (Bundle.Notes), so this walk -- linked into a root-exec'd binary that runs on
+// every pull -- stays free of any logging dependency. What the waiver means
+// now that its only log line is going away: on a UKI node the group/other-
+// writable check on "/" is PERMANENTLY waived, so the lock's integrity rests
+// on the uid check, O_NOFOLLOW, the device anchor and the read-only mount, not
+// on the mode.
+func checkDirSafe(fd int, label string, notes *walkNotes) (ok bool, detail string) {
 	var st unix.Stat_t
 	if err := fstatFn(fd, &st); err != nil {
 		return false, fmt.Sprintf("fstat %q: %v", label, err)
@@ -217,8 +260,8 @@ func checkDirSafe(fd int, label string) (ok bool, detail string) {
 	}
 	if st.Mode&0o022 != 0 {
 		if dirReadOnly(fd) {
-			logrus.Warnf("image-import: waived group/other-writable check for %q: filesystem is read-only (mode %#o)",
-				label, st.Mode&0o7777)
+			notes.add(fmt.Sprintf("waived group/other-writable check for %q: filesystem is read-only (mode %#o)",
+				label, st.Mode&0o7777))
 			return true, ""
 		}
 		return false, fmt.Sprintf("%q is group- or other-writable (mode %#o)", label, st.Mode&0o7777)

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kairos-io/provider-kubernetes/internal/imageimport"
+	"github.com/kairos-io/provider-kubernetes/internal/imagelock"
 	"github.com/kairos-io/provider-kubernetes/internal/imageverifier"
 )
 
@@ -17,8 +17,8 @@ const (
 	otherSHA   = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 )
 
-func bundledPins() []imageimport.Pin {
-	return []imageimport.Pin{{Ref: pauseRef, Digest: pauseIndex, Verified: true}}
+func bundledPins() []imagelock.Pin {
+	return []imagelock.Pin{{Ref: pauseRef, Digest: pauseIndex, Verified: true}}
 }
 
 // recorder captures what the verifier would have told the node, and whether it
@@ -42,8 +42,8 @@ func (r *recorder) settle() {
 	r.order = append(r.order, "settle")
 }
 
-func (r *recorder) loader(pins []imageimport.Pin, err error) func() ([]imageimport.Pin, error) {
-	return func() ([]imageimport.Pin, error) {
+func (r *recorder) loader(pins []imagelock.Pin, err error) func() ([]imagelock.Pin, error) {
+	return func() ([]imagelock.Pin, error) {
 		r.loads++
 		return pins, err
 	}
@@ -58,7 +58,7 @@ func TestRun(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		args       []string
-		pins       []imageimport.Pin
+		pins       []imagelock.Pin
 		loadErr    error
 		wantCode   int
 		wantStdout string
@@ -92,7 +92,7 @@ func TestRun(t *testing.T) {
 		},
 		{
 			name: "a node that bundled nothing allows the pull SILENTLY",
-			args: argv(pauseRef, otherSHA), loadErr: imageimport.ErrNotBundled,
+			args: argv(pauseRef, otherSHA), loadErr: imagelock.ErrNotBundled,
 			wantCode: exitAllow, wantNotes: 0, wantLoads: 1,
 		},
 		{
@@ -103,7 +103,7 @@ func TestRun(t *testing.T) {
 		{
 			name: "a lock that pins one reference twice is unusable, so the pull is allowed",
 			args: argv(pauseRef, otherSHA),
-			pins: []imageimport.Pin{
+			pins: []imagelock.Pin{
 				{Ref: pauseRef, Digest: pauseIndex, Verified: true},
 				{Ref: pauseRef, Digest: otherSHA, Verified: true},
 			},
@@ -112,7 +112,7 @@ func TestRun(t *testing.T) {
 		{
 			name:     "an entry pinning no digest cannot be enforced, so the pull is allowed",
 			args:     argv(pauseRef, pauseIndex),
-			pins:     []imageimport.Pin{{Ref: pauseRef, Verified: true}},
+			pins:     []imagelock.Pin{{Ref: pauseRef, Verified: true}},
 			wantCode: exitAllow, wantNotes: 1, wantLoads: 1,
 		},
 	} {
@@ -234,7 +234,7 @@ func TestNoPinCarriesTheAttestingIdentity(t *testing.T) {
 		what reflect.Type
 		want []string
 	}{
-		{reflect.TypeOf(imageimport.Pin{}), []string{"Ref", "Digest", "ManifestDigest", "Verified", "VerifyReason"}},
+		{reflect.TypeOf(imagelock.Pin{}), []string{"Ref", "Digest", "ManifestDigest", "Verified", "VerifyReason"}},
 		{reflect.TypeOf(imageverifier.Entry{}), []string{"Ref", "Digest", "ManifestDigest", "Verified", "VerifyReason"}},
 		{reflect.TypeOf(imageverifier.Pin{}), []string{"Digest", "ManifestDigest", "Verified", "VerifyReason"}},
 	} {
@@ -242,6 +242,16 @@ func TestNoPinCarriesTheAttestingIdentity(t *testing.T) {
 			var got []string
 			for i := range tc.what.NumField() {
 				got = append(got, tc.what.Field(i).Name)
+			}
+			// imagelock.ParseLock's document is exported, so VerifiedBy's cosign
+			// identity and issuer are reachable by a careless caller; none of
+			// these types may carry them, whatever the exact field set is.
+			for _, name := range got {
+				for _, banned := range []string{"Identity", "Issuer", "VerifiedBy"} {
+					if strings.Contains(name, banned) {
+						t.Errorf("field %q carries attesting-identity content (%s); verifier messages surface in pod events", name, banned)
+					}
+				}
 			}
 			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
 				t.Errorf("fields = %v, want exactly %v; a new field here widens what a refusal message and the journal can carry, so it needs a security review",

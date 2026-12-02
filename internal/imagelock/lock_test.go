@@ -1,4 +1,4 @@
-package imageimport
+package imagelock
 
 import (
 	"bytes"
@@ -10,15 +10,15 @@ import (
 
 // validLockDoc returns a single-entry lock and its canonical byte rendering,
 // which ParseLock must accept.
-func validLockDoc() (lock, []byte) {
-	l := lock{
+func validLockDoc() (Lock, []byte) {
+	l := Lock{
 		KubernetesVersion: "v1.37.0",
 		ImageRepository:   "registry.k8s.io",
-		VerifiedBy: lockVerifiedBy{
+		VerifiedBy: VerifiedBy{
 			Identity: "krel-trust@k8s-releng-prod.iam.gserviceaccount.com",
 			Issuer:   "https://accounts.google.com",
 		},
-		Images: []lockImage{
+		Images: []Image{
 			{
 				Ref:            "registry.k8s.io/pause:3.10.2",
 				Digest:         "sha256:" + strings.Repeat("a", 64),
@@ -119,7 +119,7 @@ func TestParseLockRejects(t *testing.T) {
 // derived tarball), and two DIFFERENT refs whose '/'/':' -> '_' substitution
 // happens to derive the identical tarball name.
 func TestParseLockRejectsDuplicateRefAndTarball(t *testing.T) {
-	base := func() lock {
+	base := func() Lock {
 		l, _ := validLockDoc()
 		return l
 	}
@@ -134,7 +134,7 @@ func TestParseLockRejectsDuplicateRefAndTarball(t *testing.T) {
 
 	t.Run("duplicate tarball via different refs", func(t *testing.T) {
 		l := base()
-		l.Images = []lockImage{
+		l.Images = []Image{
 			{Ref: "registry.k8s.io/a:b_c", Digest: "sha256:" + strings.Repeat("a", 64),
 				Tarball: "registry.k8s.io_a_b_c.tar", Verified: true, VerifyReason: ""},
 			{Ref: "registry.k8s.io/a_b:c", Digest: "sha256:" + strings.Repeat("b", 64),
@@ -162,7 +162,7 @@ func TestParseLockRejectsEntryCountBounds(t *testing.T) {
 		for i := 0; i < maxLockEntries+1; i++ {
 			tag := fmt.Sprintf("t%d", i)
 			ref := "registry.k8s.io/x:" + tag
-			l.Images = append(l.Images, lockImage{
+			l.Images = append(l.Images, Image{
 				Ref: ref, Digest: fmt.Sprintf("sha256:%064d", i),
 				Tarball: tarballForRef(ref), Verified: true, VerifyReason: "",
 			})
@@ -175,54 +175,54 @@ func TestParseLockRejectsEntryCountBounds(t *testing.T) {
 
 // TestParseLockRejectsBadValues is O-5's per-field value-rule negative set.
 func TestParseLockRejectsBadValues(t *testing.T) {
-	mutate := func(f func(*lock)) []byte {
+	mutate := func(f func(*Lock)) []byte {
 		l, _ := validLockDoc()
 		f(&l)
 		return renderLock(l)
 	}
 
 	cases := map[string][]byte{
-		"bad ref (uppercase path)": mutate(func(l *lock) {
+		"bad ref (uppercase path)": mutate(func(l *Lock) {
 			l.Images[0].Ref = "registry.k8s.io/Pause:3.10.2"
 			l.Images[0].Tarball = tarballForRef(l.Images[0].Ref)
 		}),
-		"ref not under imageRepository": mutate(func(l *lock) {
+		"ref not under imageRepository": mutate(func(l *Lock) {
 			l.Images[0].Ref = "quay.io/pause:3.10.2"
 			l.Images[0].Tarball = tarballForRef(l.Images[0].Ref)
 		}),
-		"bad digest (not 64 hex)": mutate(func(l *lock) {
+		"bad digest (not 64 hex)": mutate(func(l *Lock) {
 			l.Images[0].Digest = "sha256:deadbeef"
 		}),
-		"bad digest (missing prefix)": mutate(func(l *lock) {
+		"bad digest (missing prefix)": mutate(func(l *Lock) {
 			l.Images[0].Digest = strings.Repeat("a", 64)
 		}),
-		"bad manifestDigest (not 64 hex)": mutate(func(l *lock) {
+		"bad manifestDigest (not 64 hex)": mutate(func(l *Lock) {
 			l.Images[0].ManifestDigest = "sha256:deadbeef"
 		}),
-		"bad manifestDigest (uppercase hex)": mutate(func(l *lock) {
+		"bad manifestDigest (uppercase hex)": mutate(func(l *Lock) {
 			l.Images[0].ManifestDigest = "sha256:" + strings.Repeat("A", 64)
 		}),
-		"bad manifestDigest (empty)": mutate(func(l *lock) {
+		"bad manifestDigest (empty)": mutate(func(l *Lock) {
 			l.Images[0].ManifestDigest = ""
 		}),
-		"tarball does not match ref": mutate(func(l *lock) {
+		"tarball does not match ref": mutate(func(l *Lock) {
 			l.Images[0].Tarball = "something-else.tar"
 		}),
-		"bad kubernetesVersion (no leading v)": mutate(func(l *lock) {
+		"bad kubernetesVersion (no leading v)": mutate(func(l *Lock) {
 			l.KubernetesVersion = "1.37.0"
 		}),
-		"bad imageRepository (no host)": mutate(func(l *lock) {
+		"bad imageRepository (no host)": mutate(func(l *Lock) {
 			l.ImageRepository = "myregistry"
 			l.Images[0].Ref = "myregistry/pause:3.10.2"
 			l.Images[0].Tarball = tarballForRef(l.Images[0].Ref)
 		}),
-		"verified true with non-empty reason": mutate(func(l *lock) {
+		"verified true with non-empty reason": mutate(func(l *Lock) {
 			l.Images[0].VerifyReason = "no-upstream-signature"
 		}),
-		"verified false with empty reason": mutate(func(l *lock) {
+		"verified false with empty reason": mutate(func(l *Lock) {
 			l.Images[0].Verified = false
 		}),
-		"verified false with wrong reason": mutate(func(l *lock) {
+		"verified false with wrong reason": mutate(func(l *Lock) {
 			l.Images[0].Verified = false
 			l.Images[0].VerifyReason = "not-signed"
 		}),

@@ -20,7 +20,7 @@ import (
 )
 
 // --- test infra: seams, tree builder, fake runner, log capture ---
-// (mirrors internal/imageimport/bundle_linux_test.go's seam pattern and
+// (mirrors internal/imagelock/walk_linux_test.go's seam pattern and
 // internal/imageimport/imageimport_test.go's messageHook/captureLogs, which
 // are unexported in that package and so cannot be imported directly.)
 

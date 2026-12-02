@@ -100,7 +100,7 @@ func TestParseImagesLock(t *testing.T) {
 // lock the importer would accept) to the real bundle-images.sh output of every
 // supported minor: parse then render must give the golden bytes back.
 func TestRenderImagesLockMatchesGoldenLocks(t *testing.T) {
-	goldens, err := filepath.Glob("../../internal/imageimport/testdata/images.lock.v*")
+	goldens, err := filepath.Glob("../../internal/imagelock/testdata/images.lock.v*")
 	if err != nil || len(goldens) == 0 {
 		t.Fatalf("no golden images.lock files (%v)", err)
 	}
