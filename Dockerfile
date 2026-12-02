@@ -111,9 +111,50 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ENV CGO_ENABLED=0
+# Both binaries are built in ONE RUN so they share the module cache and this
+# stage's CGO_ENABLED=0: agent-provider-kubernetes (the Kairos provider) and
+# provider-kubernetes-image-verifier (the containerd bindir image verifier,
+# ADR-20, installed into /usr/lib/containerd/image-verifier/bin below).
+#
+# Deliberately NO TARGETARCH/GOARCH plumbing. This stage carries no --platform,
+# so BuildKit already runs it for TARGETPLATFORM and `go build` is native here --
+# exactly how agent-provider-kubernetes has always been built. Adding a GOARCH
+# cross-compile path would be a second, divergent way to produce the same
+# binaries, and for the verifier a wrong-architecture file is not a cosmetic bug:
+# containerd execs it on every image pull and an exec failure FAILS the pull, so
+# it would block every pull on the node.
 RUN go build \
       -ldflags "-X github.com/kairos-io/provider-kubernetes/version.Version=${PROVIDER_VERSION} -w -s" \
-      -o /out/agent-provider-kubernetes .
+      -o /out/agent-provider-kubernetes . \
+ && go build \
+      -ldflags "-X github.com/kairos-io/provider-kubernetes/version.Version=${PROVIDER_VERSION} -w -s" \
+      -o /out/provider-kubernetes-image-verifier ./cmd/provider-kubernetes-image-verifier
+
+# Assert the two build settings both binaries depend on, from the build info
+# recorded IN each binary (`go version -m`), not from this file's own ENV -- an
+# ENV says what was intended, the build info says what happened:
+#   - CGO_ENABLED=0, so the artifact is statically linked. The final image is
+#     musl, and containerd execs the VERIFIER on every image pull: an entry it
+#     cannot exec is returned as an ERROR, which fails the pull outright, so a
+#     dynamically linked build would risk blocking every pull on the node,
+#     workloads included. (The shipped file is re-checked for PT_INTERP in the
+#     final stage; this catches it one layer earlier, at the cause.)
+#   - the -X version.Version=${PROVIDER_VERSION} stamp actually reached each
+#     binary. The verifier's syslog line carries that value, and a silently
+#     unstamped build would report "dev" forever on a release image.
+# The verifier's sha256 is recorded next to it so the final stage can prove the
+# file it ships is byte-identical to this build output.
+RUN set -eu; \
+    for b in agent-provider-kubernetes provider-kubernetes-image-verifier; do \
+      info="$(go version -m "/out/${b}")"; \
+      printf '%s\n' "${info}" | grep -qE '^[[:space:]]*build[[:space:]]+CGO_ENABLED=0$' \
+        || { printf '%s\n' "${info}" >&2; echo "FATAL: ${b} was not built with CGO_ENABLED=0; on this musl image a dynamically linked binary can fail to exec, and for the image verifier a failed exec blocks EVERY image pull on the node" >&2; exit 1; }; \
+      printf '%s\n' "${info}" | grep -qF -- "-X github.com/kairos-io/provider-kubernetes/version.Version=${PROVIDER_VERSION} -w -s" \
+        || { printf '%s\n' "${info}" >&2; echo "FATAL: the version stamp did not reach ${b}; it would report the wrong version for the lifetime of the image" >&2; exit 1; }; \
+      printf '%s: %s\n' "${b}" "$(printf '%s\n' "${info}" | grep -E '^[[:space:]]*build[[:space:]]+GO(OS|ARCH)=' | tr -d '\t' | tr '\n' ' ')"; \
+    done; \
+    ( cd /out && sha256sum provider-kubernetes-image-verifier > provider-kubernetes-image-verifier.sha256 ); \
+    echo "both binaries: CGO_ENABLED=0, version ${PROVIDER_VERSION}; verifier $(cat /out/provider-kubernetes-image-verifier.sha256)"
 
 # ----------------------------------------------------------------------------
 # Stage: download and verify Kubernetes binaries (kubeadm, kubectl, crictl).
@@ -571,23 +612,38 @@ COPY --chmod=0644 usr-lib-systemd/kubelet.service.d/50-provider-kubernetes-exec-
 # persistent /opt and whose contents containerd EXECUTES as root: the image-verifier
 # bin_dir (run on every pull) and the NRI plugin_path (launched at every daemon
 # start). containerd/config.toml points both here; see the comments there for the
-# plugin IDs and the upstream defaults. They ship empty, which is the same "nothing
-# to run" state a stock node has, except that this one lives on the read-only image.
+# plugin IDs and the upstream defaults. The NRI one ships empty, which is the same
+# "nothing to run" state a stock node has, except that this one lives on the
+# read-only image; the verifier bin_dir ships exactly one entry (ADR-20, installed
+# further down -- it needs the bundled images.lock to exist first).
 # Modes are set explicitly per directory rather than via mkdir's umask (PR #37).
+#
+# /etc/containerd/certs.d is the third directory and the odd one out: it is the
+# registry.config_path containerd/config.toml sets, it is OPERATOR-owned (/etc is
+# persistent on Kairos by design, which is the point -- a node operator must be
+# able to add certs.d/<host>/hosts.toml), and containerd never executes anything
+# from it. It ships empty, which is a measured no-op: nothing stats config_path,
+# and a host with no entry resolves to the default registry host. It exists so the
+# remedy a verifier refusal points at has a home, and so that setting config_path
+# -- which is what turns the deprecated `mirrors` form into containerd's own
+# immediate failure instead of a silent image-verifier bypass -- costs nothing.
 RUN set -eux; \
     for d in /usr/lib/containerd /usr/lib/containerd/image-verifier \
-             /usr/lib/containerd/image-verifier/bin /usr/lib/nri /usr/lib/nri/plugins; do \
+             /usr/lib/containerd/image-verifier/bin /usr/lib/nri /usr/lib/nri/plugins \
+             /etc/containerd/certs.d; do \
       mkdir -p "$d"; chown 0:0 "$d"; chmod 0755 "$d"; \
     done
 
-# Same check for the directories this block adds: the drop-in directories above and
-# the two containerd executes from. A 0644 directory here would make systemd unable
-# to read the drop-in as anything but root, which is how the /etc ones were caught.
+# Same check for the directories this block adds: the drop-in directories above,
+# the two containerd executes from, and certs.d. A 0644 directory here would make
+# systemd unable to read the drop-in as anything but root, which is how the /etc
+# ones were caught.
 RUN set -eu; \
     bad=""; \
     for d in /usr/lib/systemd/system/containerd.service.d /usr/lib/systemd/system/kubelet.service.d \
              /usr/lib/containerd /usr/lib/containerd/image-verifier \
-             /usr/lib/containerd/image-verifier/bin /usr/lib/nri /usr/lib/nri/plugins; do \
+             /usr/lib/containerd/image-verifier/bin /usr/lib/nri /usr/lib/nri/plugins \
+             /etc/containerd/certs.d; do \
       got="$(stat -c '%F|%u|%g|%a' "${d}")"; \
       [ "${got}" = "directory|0|0|755" ] || bad="${bad} ${d} is ${got},"; \
     done; \
@@ -610,6 +666,134 @@ RUN set -eu; \
 # the owner and mode of the whole path on the shipped image.
 COPY --from=image-bundler /images /system/provider-kubernetes/images
 
+# --- containerd bindir image verifier (ADR-20, R-IMGPROV) -------------------
+# containerd execs every entry of its image-verifier bin_dir, as root, on every
+# CRI image pull, and may refuse the pull. This installs the one entry: the
+# verifier that refuses a pull which re-points a reference images.lock pins at a
+# digest the build did not attest. It must come AFTER the bundle COPY above,
+# because the build-time cases below run it against the SHIPPED images.lock.
+#
+# No --chmod: `go build` output is already 0755 and COPY --from preserves the
+# mode, while --chmod also lands on the parent directories a COPY creates in a
+# builder-dependent way (see the drop-in note above), and the parents here were
+# just created and asserted at 0755.
+COPY --from=provider-builder /out/provider-kubernetes-image-verifier /usr/lib/containerd/image-verifier/bin/provider-kubernetes-image-verifier
+
+# Gate the install in the build, the same way the final stage already runs
+# `kubeadm config images list` below. Identity and ELF shape first, then THREE
+# REAL EXEC CASES -- which is the part that matters, because containerd reads ANY
+# non-zero exit as a refusal and an exec that FAILS (a 0644 file, a directory, a
+# dynamically linked or wrong-architecture binary) is returned as an error, which
+# fails the pull outright. A bad file here blocks every image pull on the node,
+# workloads included.
+#
+# Identity: a regular root:root 0755 file, the SOLE entry of bin_dir, and
+# byte-identical to the build output (the sha256 the builder stage recorded).
+# Shape: ELF64 little-endian, the same e_machine as the image's own kubeadm
+# (which this stage already executes, so it is a known-good reference for
+# TARGETARCH without naming architectures here), and NO PT_INTERP -- the
+# static-link assertion on the shipped artifact, complementing the build-info
+# CGO_ENABLED=0 check in provider-builder.
+#
+# The exec cases:
+#   (i)   an unlisted reference exits 0 with EMPTY stdout -- proves a working
+#         executable of the right architecture, proves unpinned references are
+#         allowed (which is what keeps every workload pull working), and proves
+#         an allow says nothing (containerd discards an allow's output, so
+#         anything written there is noise an operator can never see);
+#   (ii)  the FIRST images.lock reference at its REAL digest exits 0 with empty
+#         stdout. This is the non-negotiable case: it proves the lock PATH, the
+#         file mode and the canonical parse all work on the SHIPPED layout. A
+#         wrong lock path degrades the control to a silent no-op that cases (i)
+#         and (iii) would both still pass;
+#   (iii) the same reference at a length-preserving digest the lock does not pin
+#         exits exactly 1 and explains itself on STDOUT (containerd reads the
+#         reason from stdout only). Exactly 1, not just non-zero: a 2 would mean
+#         a panic or a flag-parse exit, which this binary must never produce.
+# A variant that bundles NO control-plane images takes the explicit no-bundle
+# branch, which asserts the same silent allow -- so the build always knows which
+# of the two it produced instead of quietly skipping the pinned cases. The branch
+# is chosen by the bundle DIRECTORY, not by images.lock: a lock that moved or
+# failed to ship would otherwise look like "nothing to enforce" and pass, while
+# leaving the verifier failing open on every pull.
+#
+# Fields are read with grep/sed because the image ships no jq; stdin comes from
+# /dev/null and -stdin-media-type is always passed, so the invocation matches
+# containerd's argv (pkg/imageverifier/bindir/bindir.go runVerifier).
+RUN --mount=type=bind,from=provider-builder,src=/out,dst=/pb \
+    set -eu; \
+    bin=/usr/lib/containerd/image-verifier/bin; \
+    v="${bin}/provider-kubernetes-image-verifier"; \
+    got="$(stat -c '%F|%u|%g|%a' "${v}")"; \
+    [ "${got}" = "regular file|0|0|755" ] \
+      || { echo "FATAL: ${v} is ${got}, want regular file|0|0|755" >&2; exit 1; }; \
+    n="$(ls -A "${bin}" | wc -l)"; \
+    [ "${n}" -eq 1 ] \
+      || { ls -la "${bin}" >&2; echo "FATAL: ${bin} holds ${n} entries, want exactly 1; containerd execs every entry os.ReadDir lists, directories included" >&2; exit 1; }; \
+    want="$(cut -d' ' -f1 < /pb/provider-kubernetes-image-verifier.sha256)"; \
+    gotsum="$(sha256sum < "${v}" | cut -d' ' -f1)"; \
+    [ "${gotsum}" = "${want}" ] \
+      || { echo "FATAL: ${v} is sha256 ${gotsum}, but provider-builder produced ${want}" >&2; exit 1; }; \
+    ident="$(od -An -tu1 -j0 -N6 "${v}" | tr -s ' ' | sed 's/^ //;s/ $//')"; \
+    [ "${ident}" = "127 69 76 70 2 1" ] \
+      || { echo "FATAL: ${v} is not a little-endian 64-bit ELF (e_ident '${ident}', want '127 69 76 70 2 1')" >&2; exit 1; }; \
+    mach="$(od -An --endian=little -tu2 -j18 -N2 "${v}" | tr -d ' ')"; \
+    kmach="$(od -An --endian=little -tu2 -j18 -N2 /usr/bin/kubeadm | tr -d ' ')"; \
+    [ "${mach}" = "${kmach}" ] \
+      || { echo "FATAL: ${v} is ELF machine ${mach}, but this image's kubeadm is ${kmach}; a wrong-architecture verifier blocks EVERY image pull" >&2; exit 1; }; \
+    phoff="$(od -An --endian=little -tu8 -j32 -N8 "${v}" | tr -d ' ')"; \
+    phentsize="$(od -An --endian=little -tu2 -j54 -N2 "${v}" | tr -d ' ')"; \
+    phnum="$(od -An --endian=little -tu2 -j56 -N2 "${v}" | tr -d ' ')"; \
+    [ "${phnum}" -gt 0 ] && [ "${phentsize}" -ge 56 ] \
+      || { echo "FATAL: ${v} has an unreadable ELF program-header table (phoff ${phoff}, phentsize ${phentsize}, phnum ${phnum})" >&2; exit 1; }; \
+    i=0; \
+    while [ "${i}" -lt "${phnum}" ]; do \
+      ptype="$(od -An --endian=little -tu4 -j"$(( phoff + i * phentsize ))" -N4 "${v}" | tr -d ' ')"; \
+      [ "${ptype}" != 3 ] \
+        || { echo "FATAL: ${v} has a PT_INTERP segment, i.e. it is dynamically linked; build it with CGO_ENABLED=0" >&2; exit 1; }; \
+      i=$(( i + 1 )); \
+    done; \
+    [ ! -e /opt/containerd/image-verifier ] \
+      || { ls -la /opt/containerd/image-verifier >&2; echo "FATAL: the image ships /opt/containerd/image-verifier, which is containerd's DEFAULT bin_dir and lives on the Kairos-persistent, writable /opt. If an operator replaces /etc/containerd/config.toml wholesale, bin_dir reverts to that default: it must be absent, so the revert lands on a missing directory (an explicit no-exec OK, bindir.go:62-67) instead of a root-exec-on-every-pull hook in a writable directory" >&2; exit 1; }; \
+    mt=application/vnd.oci.descriptor.v1+json; \
+    zero=sha256:0000000000000000000000000000000000000000000000000000000000000000; \
+    out="$("${v}" -name docker.io/library/nginx:1.27 -digest "${zero}" -stdin-media-type "${mt}" </dev/null)" \
+      || { echo "FATAL: the verifier did not allow an unlisted reference; every workload pull on the node would be refused" >&2; exit 1; }; \
+    [ -z "${out}" ] \
+      || { echo "FATAL: the verifier wrote to stdout while ALLOWING an unlisted reference: '${out}'" >&2; exit 1; }; \
+    imgdir=/system/provider-kubernetes/images; \
+    lock="${imgdir}/images.lock"; \
+    if [ -d "${imgdir}" ] && [ ! -e "${lock}" ]; then \
+      ls -la "${imgdir}" >&2; \
+      echo "FATAL: ${imgdir} exists but ${lock} does not, so the verifier has nothing to enforce and FAILS OPEN on every pull while this gate would otherwise report success" >&2; exit 1; \
+    fi; \
+    if [ ! -d "${imgdir}" ]; then \
+      out="$("${v}" -name registry.k8s.io/pause:3.10.2 -digest "${zero}" -stdin-media-type "${mt}" </dev/null)" \
+        || { echo "FATAL: this variant bundles nothing, so the verifier must allow every pull, but it refused" >&2; exit 1; }; \
+      [ -z "${out}" ] \
+        || { echo "FATAL: this variant bundles nothing and the verifier must stay silent, but it wrote: '${out}'" >&2; exit 1; }; \
+      echo "image verifier: ${v} root:root 0755, sole entry, static, sha256 ${gotsum}; this variant bundles no images at all (${imgdir} absent), so allow-and-stay-silent is the whole contract"; \
+    else \
+      entry="$(grep -m1 '"ref"' "${lock}")" \
+        || { echo "FATAL: ${lock} has no image entry to check the verifier against" >&2; exit 1; }; \
+      ref="$(printf '%s\n' "${entry}" | sed -n 's/.*"ref"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"; \
+      dig="$(printf '%s\n' "${entry}" | sed -n 's/.*"digest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"; \
+      case "${ref}" in */*:*) : ;; *) echo "FATAL: no usable <host>/<name>:<tag> ref in ${lock}: '${ref}'" >&2; exit 1 ;; esac; \
+      case "${dig}" in sha256:????????????????????????????????????????????????????????????????) : ;; \
+        *) echo "FATAL: no usable digest for ${ref} in ${lock}: '${dig}'" >&2; exit 1 ;; esac; \
+      out="$("${v}" -name "${ref}" -digest "${dig}" -stdin-media-type "${mt}" </dev/null)" \
+        || { echo "FATAL: the verifier refused ${ref} at the digest ${lock} attests; every control-plane pull would be refused. Is ${lock} where the verifier reads it?" >&2; exit 1; }; \
+      [ -z "${out}" ] \
+        || { echo "FATAL: the verifier wrote to stdout while ALLOWING the attested ${ref}: '${out}'" >&2; exit 1; }; \
+      rc=0; \
+      out="$("${v}" -name "${ref}" -digest "${zero}" -stdin-media-type "${mt}" </dev/null)" || rc=$?; \
+      [ "${rc}" -eq 1 ] \
+        || { echo "FATAL: the verifier exited ${rc} for ${ref} at an unpinned digest, want exactly 1" >&2; exit 1; }; \
+      case "${out}" in *REFUSED*) : ;; \
+        *) echo "FATAL: the refusal reason on stdout does not say REFUSED: '${out}'" >&2; exit 1 ;; esac; \
+      echo "image verifier: ${v} root:root 0755, sole entry, static, sha256 ${gotsum}; allows unlisted silently, allows ${ref} at ${dig}, refuses it at another digest with REFUSED"; \
+    fi
+
 # Pin containerd's pod-sandbox (pause) image to the EXACT version the bundled
 # kubeadm expects for this Kubernetes minor, instead of a hardcoded tag. kubeadm
 # bumps the pause version per release (e.g. 3.10.1 in 1.35 -> 3.10.2 in 1.36/1.37);
@@ -624,6 +808,50 @@ RUN set -eux; \
     sed -i "s#^\([[:space:]]*sandbox_image[[:space:]]*=\).*#\1 \"${pause}\"#" /etc/containerd/config.toml; \
     grep -q "sandbox_image = \"${pause}\"" /etc/containerd/config.toml; \
     echo "pinned containerd sandbox_image to ${pause}"
+
+# Pin every BUNDLED reference in containerd's CRI image config, not just the
+# sandbox (ADR-20 ordering condition; see the pinned_images comment in
+# containerd/config.toml for why this has to ship with the image verifier). The
+# refs are version-specific, so the table is generated from the SHIPPED
+# images.lock here, the same way sandbox_image is generated from kubeadm above.
+#
+# Insertion is head/cat/tail rather than `sed r`, because the anchor is a TOML
+# table header full of '[', '.' and '"' and escaping it into a sed address is how
+# that kind of line gets silently mismatched. Writing with `cat > "${cfg}"`
+# truncates in place, so the file keeps its 0644 mode.
+RUN set -eu; \
+    cfg=/etc/containerd/config.toml; \
+    lock=/system/provider-kubernetes/images/images.lock; \
+    hdr='[plugins."io.containerd.cri.v1.images".pinned_images]'; \
+    hits="$(grep -cF "${hdr}" "${cfg}")"; \
+    [ "${hits}" -eq 1 ] \
+      || { echo "FATAL: ${cfg} has ${hits} '${hdr}' table headers, want exactly 1" >&2; exit 1; }; \
+    if [ ! -e "${lock}" ]; then \
+      # Equivalent to "this variant bundles nothing": the image-verifier gate
+      # above already refuses a bundle directory that exists without its lock.
+      echo "pinned_images: this variant bundles no images.lock; only the sandbox entry is pinned"; \
+    else \
+      refs="$(sed -n 's/.*"ref"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${lock}")"; \
+      [ -n "${refs}" ] || { echo "FATAL: no image refs in ${lock}" >&2; exit 1; }; \
+      : > /tmp/pinned; \
+      for ref in ${refs}; do \
+        case "${ref}" in */*:*) : ;; *) echo "FATAL: unusable ref '${ref}' in ${lock}" >&2; exit 1 ;; esac; \
+        key="${ref#*/}"; key="${key%:*}"; \
+        printf '    bundled-%s = "%s"\n' "$(printf '%s' "${key}" | tr '/' '-')" "${ref}" >> /tmp/pinned; \
+      done; \
+      dups="$(cut -d'=' -f1 /tmp/pinned | sort | uniq -d)"; \
+      [ -z "${dups}" ] \
+        || { echo "FATAL: two bundled refs reduce to the same pinned_images key:${dups}" >&2; exit 1; }; \
+      ln="$(grep -nF "${hdr}" "${cfg}" | cut -d: -f1)"; \
+      { head -n "${ln}" "${cfg}"; cat /tmp/pinned; tail -n "+$(( ln + 1 ))" "${cfg}"; } > /tmp/config.toml; \
+      cat /tmp/config.toml > "${cfg}"; \
+      rm -f /tmp/pinned /tmp/config.toml; \
+      for ref in ${refs}; do \
+        grep -qF "= \"${ref}\"" "${cfg}" \
+          || { echo "FATAL: ${ref} is bundled but not pinned in ${cfg}" >&2; exit 1; }; \
+      done; \
+      echo "pinned_images: $(printf '%s\n' "${refs}" | wc -l) bundled refs pinned, plus sandbox"; \
+    fi
 
 # --- Boot-time setup --------------------------------------------------------
 # There is no `systemctl enable` here any more (ADR-19 U2): it writes ABSOLUTE
