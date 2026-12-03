@@ -1,0 +1,494 @@
+package verifierreport
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/kairos-io/provider-kubernetes/internal/imageverifier"
+)
+
+func TestEvaluateAllGoodIsNineOK(t *testing.T) {
+	r := Evaluate(goodInputs())
+	if len(r.Findings) != 9 || r.Summary.Facts != 9 {
+		t.Fatalf("want nine facts, got %d", len(r.Findings))
+	}
+	for _, f := range r.Findings {
+		if f.Result != ResultOK {
+			t.Errorf("%s = %s (%s), want ok", f.Check, f.Result, f.Detail)
+		}
+	}
+	want := []Check{CheckBinDir, CheckBinDirEntry, CheckUseLocalImagePull, CheckMaxConcurrentDownloads,
+		CheckDisableSnapshotAnnotations, CheckDiscardUnpackedLayers, CheckImagePullWithSyncFS,
+		CheckRegistryDeprecations, CheckLegacyBinDir}
+	for i, c := range want {
+		if r.Findings[i].Check != c {
+			t.Fatalf("position %d is %s, want %s", i, r.Findings[i].Check, c)
+		}
+	}
+	if r.Summary.OK != 9 || r.Summary.Level() != LevelInfo || r.Summary.Dump != "ok" || r.Summary.Deprecations != "ok" {
+		t.Fatalf("summary = %+v", r.Summary)
+	}
+}
+
+// mutate returns inputs with one fact altered into the given result.
+type mutation struct {
+	name   string
+	check  Check
+	want   Result
+	mutate func(*Inputs)
+}
+
+func cri(key, val string) func(*Inputs) {
+	return func(in *Inputs) {
+		m := criDefaults()
+		if val == "\x00" {
+			delete(m, key)
+		} else {
+			m[key] = val
+		}
+		in.Dump.Stdout = dumpText(m, imageverifier.BinDir)
+	}
+}
+
+func entry(f func(*EntryFact)) func(*Inputs) {
+	return func(in *Inputs) {
+		d := goodDir()
+		f(&d.Entries[0])
+		in.BinDir = d
+	}
+}
+
+func evalMutations() []mutation {
+	ms := []mutation{
+		{"bin_dir other", CheckBinDir, ResultUnexpected, func(in *Inputs) {
+			in.Dump.Stdout = dumpText(criDefaults(), LegacyBinDir)
+		}},
+		{"bin_dir is the file path not the dir", CheckBinDir, ResultUnexpected, func(in *Inputs) {
+			in.Dump.Stdout = dumpText(criDefaults(), imageverifier.InstalledPath)
+		}},
+		{"bin_dir table missing", CheckBinDir, ResultUnobserved, func(in *Inputs) {
+			in.Dump.Stdout = dumpText(criDefaults(), "\x00")
+		}},
+		{"entry kind symlink", CheckBinDirEntry, ResultUnexpected, entry(func(e *EntryFact) { e.Kind = KindSymlink })},
+		{"entry uid 1000", CheckBinDirEntry, ResultUnexpected, entry(func(e *EntryFact) { e.UID = 1000 })},
+		{"entry mode 0775", CheckBinDirEntry, ResultUnexpected, entry(func(e *EntryFact) { e.Perm = 0o775 })},
+		{"entry mode 0750", CheckBinDirEntry, ResultUnexpected, entry(func(e *EntryFact) { e.Perm = 0o750 })},
+		{"entry setuid", CheckBinDirEntry, ResultUnexpected, entry(func(e *EntryFact) { e.Perm = 0o4755 })},
+		{"entry setgid", CheckBinDirEntry, ResultUnexpected, entry(func(e *EntryFact) { e.Perm = 0o2755 })},
+		{"entry renamed", CheckBinDirEntry, ResultUnexpected, entry(func(e *EntryFact) { e.Name = "other" })},
+		{"entry lstat failed", CheckBinDirEntry, ResultUnobserved, entry(func(e *EntryFact) { e.State = PathUnobservable })},
+		{"entry owner unavailable", CheckBinDirEntry, ResultUnobserved, entry(func(e *EntryFact) { e.UIDOK = false })},
+		{"two entries", CheckBinDirEntry, ResultUnexpected, func(in *Inputs) {
+			in.BinDir.Entries = append(in.BinDir.Entries, in.BinDir.Entries[0])
+		}},
+		{"no entries", CheckBinDirEntry, ResultUnexpected, func(in *Inputs) { in.BinDir.Entries = nil }},
+		{"bin_dir is a symlink", CheckBinDirEntry, ResultUnexpected, func(in *Inputs) { in.BinDir.Kind = KindSymlink }},
+		{"bin_dir absent", CheckBinDirEntry, ResultUnexpected, func(in *Inputs) { in.BinDir = DirFact{State: PathAbsent} }},
+		{"bin_dir unreadable", CheckBinDirEntry, ResultUnobserved, func(in *Inputs) { in.BinDir.Listed = false }},
+		{"bin_dir lstat failed", CheckBinDirEntry, ResultUnobserved, func(in *Inputs) { in.BinDir = DirFact{State: PathUnobservable} }},
+
+		{"use_local true", CheckUseLocalImagePull, ResultUnexpected, cri("use_local_image_pull", "true")},
+		{"use_local absent", CheckUseLocalImagePull, ResultUnobserved, cri("use_local_image_pull", "\x00")},
+		{"max_concurrent 8", CheckMaxConcurrentDownloads, ResultUnexpected, cri("max_concurrent_downloads", "8")},
+		{"max_concurrent absent from CRI table only", CheckMaxConcurrentDownloads, ResultUnobserved, cri("max_concurrent_downloads", "\x00")},
+		{"snapshot annotations false", CheckDisableSnapshotAnnotations, ResultUnexpected, cri("disable_snapshot_annotations", "false")},
+		{"snapshot annotations absent", CheckDisableSnapshotAnnotations, ResultUnobserved, cri("disable_snapshot_annotations", "\x00")},
+		{"discard true", CheckDiscardUnpackedLayers, ResultUnexpected, cri("discard_unpacked_layers", "true")},
+		{"discard absent", CheckDiscardUnpackedLayers, ResultUnobserved, cri("discard_unpacked_layers", "\x00")},
+		{"sync_fs true", CheckImagePullWithSyncFS, ResultUnexpected, cri("image_pull_with_sync_fs", "true")},
+		{"sync_fs absent", CheckImagePullWithSyncFS, ResultUnobserved, cri("image_pull_with_sync_fs", "\x00")},
+
+		{"deprecation mirrors", CheckRegistryDeprecations, ResultUnexpected, func(in *Inputs) {
+			in.Deprecations.Stdout = "ID  LAST OCCURRENCE  MESSAGE\n" + deprecationMirrors + " now msg\n"
+		}},
+		{"deprecations tool failed", CheckRegistryDeprecations, ResultUnobserved, func(in *Inputs) {
+			in.Deprecations = ExecOutput{Failure: FailureExit}
+		}},
+
+		{"legacy populated", CheckLegacyBinDir, ResultUnexpected, func(in *Inputs) {
+			in.LegacyBinDir = DirFact{State: PathPresent, Kind: KindDirectory, Listed: true, Count: 2}
+		}},
+		{"legacy empty dir", CheckLegacyBinDir, ResultUnexpected, func(in *Inputs) {
+			in.LegacyBinDir = DirFact{State: PathPresent, Kind: KindDirectory, Listed: true}
+		}},
+		{"legacy symlink", CheckLegacyBinDir, ResultUnexpected, func(in *Inputs) {
+			in.LegacyBinDir = DirFact{State: PathPresent, Kind: KindSymlink}
+		}},
+		{"legacy lstat failed", CheckLegacyBinDir, ResultUnobserved, func(in *Inputs) {
+			in.LegacyBinDir = DirFact{State: PathUnobservable}
+		}},
+	}
+	return ms
+}
+
+// TestEvaluateEveryFactCanBeUnexpectedAndUnobserved covers all three results
+// for all nine facts (ok is the all-good case above plus the control rows).
+func TestEvaluateEveryFactReachesAllThreeResults(t *testing.T) {
+	seen := map[Check]map[Result]bool{}
+	for _, c := range []Check{CheckBinDir, CheckBinDirEntry, CheckUseLocalImagePull, CheckMaxConcurrentDownloads,
+		CheckDisableSnapshotAnnotations, CheckDiscardUnpackedLayers, CheckImagePullWithSyncFS,
+		CheckRegistryDeprecations, CheckLegacyBinDir} {
+		seen[c] = map[Result]bool{ResultOK: Evaluate(goodInputs()).Findings != nil}
+	}
+	for _, m := range evalMutations() {
+		t.Run(m.name, func(t *testing.T) {
+			in := goodInputs()
+			m.mutate(&in)
+			r := Evaluate(in)
+			got := find(r, m.check)
+			if got.Result != m.want {
+				t.Fatalf("%s = %s (%q), want %s", m.check, got.Result, got.Detail, m.want)
+			}
+			seen[m.check][got.Result] = true
+			// The mutation must not leak into any other fact's result.
+			for _, f := range r.Findings {
+				if f.Check != m.check && f.Result != ResultOK {
+					t.Errorf("mutating %s changed %s to %s", m.check, f.Check, f.Result)
+				}
+			}
+		})
+	}
+	for c, rs := range seen {
+		for _, want := range []Result{ResultOK, ResultUnexpected, ResultUnobserved} {
+			if !rs[want] {
+				t.Errorf("%s never reached %s", c, want)
+			}
+		}
+	}
+}
+
+func TestBinDirWantIsTheDirectoryNotTheInstalledFile(t *testing.T) {
+	f, ok := ConfigFactFor(CheckBinDir)
+	if !ok || f.Want != imageverifier.BinDir || f.Want == imageverifier.InstalledPath {
+		t.Fatalf("bin_dir want = %q, want the directory %q", f.Want, imageverifier.BinDir)
+	}
+	if got := find(Evaluate(goodInputs()), CheckBinDir); got.Result != ResultOK {
+		t.Fatalf("a correctly configured node reports bin_dir %s: %+v", got.Result, got)
+	}
+}
+
+func TestSharedTableIsTableScopedAndCopied(t *testing.T) {
+	facts := ConfigFacts()
+	if len(facts) != 6 {
+		t.Fatalf("want six config-file facts, got %d", len(facts))
+	}
+	for _, f := range facts {
+		if f.Table == "" || f.Key == "" || f.Want == "" {
+			t.Errorf("incomplete entry %+v", f)
+		}
+		if f.Check == CheckMaxConcurrentDownloads && f.Table != TableCRIImages {
+			t.Errorf("max_concurrent_downloads must be read from the CRI images table only")
+		}
+	}
+	facts[0].Want = "tampered"
+	if ConfigFacts()[0].Want == "tampered" {
+		t.Fatal("ConfigFacts must return a copy")
+	}
+}
+
+func TestInertDuplicateCannotSatisfyTheCRIKnob(t *testing.T) {
+	// The transfer-service table still says 3; the CRI one was tuned to 8. A
+	// whole-text match for "max_concurrent_downloads = 3" would be satisfied.
+	in := goodInputs()
+	m := criDefaults()
+	m["max_concurrent_downloads"] = "8"
+	in.Dump.Stdout = dumpText(m, imageverifier.BinDir)
+	if !strings.Contains(in.Dump.Stdout, "max_concurrent_downloads = 3") {
+		t.Fatal("fixture lost the inert occurrence")
+	}
+	if got := find(Evaluate(in), CheckMaxConcurrentDownloads); got.Result != ResultUnexpected || got.Observed != "8" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestAmbiguousKeyInOneTableIsUnobservedNeverPicked(t *testing.T) {
+	for _, dup := range []string{"use_local_image_pull = true", "use_local_image_pull = false"} {
+		in := goodInputs()
+		in.Dump.Stdout = dumpText(criDefaults(), imageverifier.BinDir, dup)
+		got := find(Evaluate(in), CheckUseLocalImagePull)
+		if got.Result != ResultUnobserved || !strings.Contains(got.Detail, "ambiguous") || got.Observed != "" {
+			t.Errorf("dup %q: %+v", dup, got)
+		}
+	}
+}
+
+func TestUnobservedNeverRendersOKAndFailureModesNeverReachOK(t *testing.T) {
+	modes := []struct {
+		name   string
+		mutate func(*Inputs)
+	}{
+		{"dump binary absent", func(in *Inputs) { in.Dump = ExecOutput{Failure: FailureAbsent} }},
+		{"dump non-zero exit", func(in *Inputs) { in.Dump = ExecOutput{Failure: FailureExit} }},
+		{"dump timeout", func(in *Inputs) { in.Dump = ExecOutput{Failure: FailureTimeout} }},
+		{"dump over cap", func(in *Inputs) { in.Dump = ExecOutput{Failure: FailureOutputCap} }},
+		{"dump other failure", func(in *Inputs) { in.Dump = ExecOutput{Failure: FailureOther} }},
+		{"dump does not parse", func(in *Inputs) { in.Dump = ExecOutput{Stdout: "\x00\x01 not toml [[[ ="} }},
+		{"dump empty with exit 0", func(in *Inputs) { in.Dump = ExecOutput{} }},
+		{"keys absent", func(in *Inputs) { in.Dump = ExecOutput{Stdout: "[plugins.'io.containerd.cri.v1.images']\n"} }},
+		{"keys ambiguous", func(in *Inputs) {
+			in.Dump.Stdout = dumpText(criDefaults(), imageverifier.BinDir,
+				"use_local_image_pull = false", "max_concurrent_downloads = 3",
+				"disable_snapshot_annotations = true", "discard_unpacked_layers = false", "image_pull_with_sync_fs = false")
+		}},
+		{"daemon down (no MainPID)", func(in *Inputs) { in.Freshness = Freshness{ConfigMtime: Stamp{100, true}} }},
+		{"proc unreadable", func(in *Inputs) { in.Freshness.ProcMtime = Stamp{} }},
+		{"config mtime unavailable", func(in *Inputs) { in.Freshness.ConfigMtime = Stamp{} }},
+		{"cmdline unreadable", func(in *Inputs) { in.Freshness.CmdlineOK = false }},
+		{"config newer", func(in *Inputs) { in.Freshness.ConfigMtime = Stamp{300, true} }},
+	}
+	cfg := map[Check]bool{}
+	for _, f := range ConfigFacts() {
+		cfg[f.Check] = true
+	}
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			in := goodInputs()
+			m.mutate(&in)
+			rep := Evaluate(in)
+			rec := render(rep)
+			for i, f := range rep.Findings {
+				if m.name == "keys ambiguous" && f.Check == CheckBinDir {
+					continue // that mode duplicates only the CRI table's keys
+				}
+				if cfg[f.Check] && f.Result == ResultOK {
+					t.Errorf("config-file fact %s rendered ok on an unusable instrument: %s", f.Check, rec.lines[i])
+				}
+				if f.Result == ResultUnobserved && strings.Contains(rec.lines[i], "result=ok") {
+					t.Errorf("unobserved line contains result=ok: %s", rec.lines[i])
+				}
+				if f.Result == ResultUnobserved && f.Observed != "" {
+					t.Errorf("unobserved %s carries an observed value %q", f.Check, f.Observed)
+				}
+			}
+			if rep.Summary.Level() == LevelInfo {
+				t.Error("a report with unobserved facts must not summarize at Info")
+			}
+		})
+	}
+	for _, f := range []Failure{FailureAbsent, FailureExit, FailureTimeout, FailureOutputCap, FailureOther} {
+		in := goodInputs()
+		in.Deprecations = ExecOutput{Failure: f, Stdout: ""}
+		if got := find(Evaluate(in), CheckRegistryDeprecations); got.Result != ResultUnobserved {
+			t.Errorf("deprecations %s -> %s", f, got.Result)
+		}
+	}
+}
+
+func TestDeprecations(t *testing.T) {
+	cases := []struct {
+		name      string
+		out       ExecOutput
+		want      Result
+		observed  string
+		mustHave  []string
+		mustNotIn []string
+	}{
+		{"empty and exit 0", ExecOutput{}, ResultOK, "none-reported", []string{"no cri-registry-mirrors/configs/auths deprecation was reported by the running daemon"}, nil},
+		{"empty and exit 1", ExecOutput{Failure: FailureExit}, ResultUnobserved, "", nil, nil},
+		{"one id", ExecOutput{Stdout: "ID\tLAST OCCURRENCE\tMESSAGE\n" + deprecationMirrors + "\t1s\tSECRET-COLUMN\n"}, ResultUnexpected, "cri-registry-mirrors", nil, []string{"SECRET-COLUMN", "io.containerd.deprecation"}},
+		{"two ids", ExecOutput{Stdout: deprecationConfigs + " a\n" + deprecationAuths + " b\n"}, ResultUnexpected, "cri-registry-configs,cri-registry-auths", nil, nil},
+		{"unrelated deprecation", ExecOutput{Stdout: "io.containerd.deprecation/pull-schema-1-image x y\n"}, ResultOK, "none-reported", nil, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := goodInputs()
+			in.Deprecations = c.out
+			rep := Evaluate(in)
+			got := find(rep, CheckRegistryDeprecations)
+			if got.Result != c.want || got.Observed != c.observed {
+				t.Fatalf("got %+v", got)
+			}
+			line := strings.Join(render(rep).lines, "\n")
+			for _, s := range c.mustHave {
+				if !strings.Contains(line, s) {
+					t.Errorf("missing %q", s)
+				}
+			}
+			for _, s := range c.mustNotIn {
+				if strings.Contains(line, s) {
+					t.Errorf("leaked %q from tool output", s)
+				}
+			}
+		})
+	}
+}
+
+func TestFreshnessQualifier(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Freshness)
+		wantOK bool
+		detail string
+	}{
+		{"config older than daemon", func(f *Freshness) {}, true, ""},
+		{"config newer than daemon", func(f *Freshness) {
+			f.ConfigMtime.Unix = 1796217607
+			f.ProcMtime.Unix = 1796217602
+			f.StatStart.Unix = 1796217602
+		}, false, "changed after containerd started"},
+		{"same second is doubt", func(f *Freshness) { f.ConfigMtime.Unix = 200 }, false, "changed after containerd started"},
+		{"MainPID unavailable", func(f *Freshness) { f.ProcMtime = Stamp{}; f.StatStart = Stamp{} }, false, "unavailable"},
+		{"/proc/pid unreadable", func(f *Freshness) { f.ProcMtime = Stamp{} }, false, "unavailable"},
+		{"stat-derived start can only lower the estimate", func(f *Freshness) { f.ProcMtime.Unix = 500; f.StatStart.Unix = 50 }, false, "changed after containerd started"},
+		{"stat-derived unavailable falls back to proc mtime", func(f *Freshness) { f.StatStart = Stamp{} }, true, ""},
+		{"--config elsewhere", func(f *Freshness) { f.Cmdline = []string{"/usr/bin/containerd", "--config", "/tmp/evil.toml"} }, false, "different config path"},
+		{"--config= elsewhere", func(f *Freshness) { f.Cmdline = []string{"/usr/bin/containerd", "--config=/tmp/evil.toml"} }, false, "different config path"},
+		{"-c elsewhere", func(f *Freshness) { f.Cmdline = []string{"/usr/bin/containerd", "-c", "/tmp/evil.toml"} }, false, "different config path"},
+		{"--config with no value", func(f *Freshness) { f.Cmdline = []string{"/usr/bin/containerd", "--config"} }, false, "different config path"},
+		{"--config default path", func(f *Freshness) { f.Cmdline = []string{"/usr/bin/containerd", "--config", ConfigPath} }, true, ""},
+		{"cmdline unreadable", func(f *Freshness) { f.CmdlineOK = false }, false, "command line is unreadable"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := goodInputs()
+			c.mutate(&in.Freshness)
+			rep := Evaluate(in)
+			for _, f := range ConfigFacts() {
+				got := find(rep, f.Check)
+				if c.wantOK && got.Result != ResultOK {
+					t.Errorf("%s = %s (%s)", f.Check, got.Result, got.Detail)
+				}
+				if !c.wantOK && (got.Result != ResultUnobserved || !strings.Contains(got.Detail, c.detail)) {
+					t.Errorf("%s = %s (%q), want unobserved containing %q", f.Check, got.Result, got.Detail, c.detail)
+				}
+			}
+			// The filesystem and daemon facts do not depend on the config file.
+			if find(rep, CheckLegacyBinDir).Result != ResultOK || find(rep, CheckBinDirEntry).Result != ResultOK ||
+				find(rep, CheckRegistryDeprecations).Result != ResultOK {
+				t.Error("freshness must only gate config-file facts")
+			}
+		})
+	}
+}
+
+func TestUseLocalImagePullAlwaysCarriesItsCaveat(t *testing.T) {
+	variants := []func(*Inputs){
+		func(*Inputs) {},
+		cri("use_local_image_pull", "true"),
+		cri("use_local_image_pull", "\x00"),
+		func(in *Inputs) { in.Dump = ExecOutput{Failure: FailureTimeout} },
+		func(in *Inputs) { in.Freshness.ConfigMtime = Stamp{999, true} },
+		func(in *Inputs) {
+			in.Dump.Stdout = dumpText(criDefaults(), imageverifier.BinDir, "use_local_image_pull = true")
+		},
+	}
+	for i, v := range variants {
+		in := goodInputs()
+		v(&in)
+		rec := render(Evaluate(in))
+		n := 0
+		for _, l := range rec.lines {
+			if strings.Contains(l, "check=use_local_image_pull ") {
+				n++
+				if !strings.Contains(l, UseLocalImagePullCaveat) {
+					t.Errorf("variant %d: caveat missing: %s", i, l)
+				}
+			} else if strings.Contains(l, "image-pull fallback") {
+				t.Errorf("variant %d: caveat leaked onto another line: %s", i, l)
+			}
+		}
+		if n != 1 {
+			t.Errorf("variant %d: %d lines for use_local_image_pull", i, n)
+		}
+	}
+}
+
+func TestNoBannedTokensInAnyRenderedLine(t *testing.T) {
+	var all []Inputs
+	for _, m := range evalMutations() {
+		in := goodInputs()
+		m.mutate(&in)
+		all = append(all, in)
+	}
+	all = append(all, goodInputs(), Inputs{}, Inputs{Dump: ExecOutput{Failure: FailureTimeout}, Deprecations: ExecOutput{Failure: FailureAbsent}})
+	for _, f := range []Failure{FailureAbsent, FailureExit, FailureTimeout, FailureOutputCap, FailureOther} {
+		in := goodInputs()
+		in.Dump, in.Deprecations = ExecOutput{Failure: f}, ExecOutput{Failure: f}
+		all = append(all, in)
+	}
+	for i, in := range all {
+		rec := render(Evaluate(in))
+		for _, l := range rec.lines {
+			if m := bannedRe.FindString(l); m != "" {
+				t.Errorf("input %d: banned token %q in %s", i, m, l)
+			}
+		}
+	}
+	// The constants themselves, which every run emits.
+	for _, s := range []string{SummaryNote, ScopeNote, UseLocalImagePullCaveat} {
+		if m := bannedRe.FindString(s); m != "" {
+			t.Errorf("banned token %q in %q", m, s)
+		}
+	}
+}
+
+func TestLineShapeLevelsAndOrdering(t *testing.T) {
+	in := goodInputs()
+	rep := Evaluate(in)
+	rec := render(rep)
+	if len(rec.lines) != 11 {
+		t.Fatalf("want 9 facts + scope + summary, got %d lines", len(rec.lines))
+	}
+	for i, l := range rec.lines[:9] {
+		if !strings.HasPrefix(l, "verifier-report: check=") || !strings.Contains(l, " result=ok source=") {
+			t.Errorf("line %d malformed: %s", i, l)
+		}
+		for _, k := range []string{" observed=", " want=", " detail="} {
+			if strings.Count(l, k) != 1 {
+				t.Errorf("line %d: key %q count != 1: %s", i, k, l)
+			}
+		}
+		if rec.levels[i] != LevelInfo {
+			t.Errorf("ok line at level %d", rec.levels[i])
+		}
+	}
+	scope := rec.lines[9]
+	for _, clause := range []string{"individual pull was routed through the verifier", "fallback condition a future containerd release may add",
+		"ctr images pull --local", "ctr content fetch", "ctr images tag", "boot ctr images import", "never re-pulled"} {
+		if !strings.Contains(scope, clause) {
+			t.Errorf("scope line missing %q", clause)
+		}
+	}
+	last := rec.lines[10]
+	if !strings.HasPrefix(last, "verifier-report: summary facts=9 ok=9 unexpected=0 unobserved=0 dump=ok deprecations=ok note=") {
+		t.Errorf("summary = %s", last)
+	}
+
+	in.Dump.Stdout = dumpText(criDefaults(), LegacyBinDir)
+	rec = render(Evaluate(in))
+	if rec.levels[0] != LevelError || rec.levels[len(rec.levels)-1] != LevelError {
+		t.Errorf("unexpected must log at Error: %v", rec.levels)
+	}
+	in = goodInputs()
+	in.Freshness.ConfigMtime = Stamp{999, true}
+	rec = render(Evaluate(in))
+	if rec.levels[0] != LevelWarn || rec.levels[len(rec.levels)-1] != LevelWarn {
+		t.Errorf("unobserved must log at Warn: %v", rec.levels)
+	}
+}
+
+func TestScopeLineIsEmittedEvenWhenEveryInstrumentFailed(t *testing.T) {
+	rec := render(Evaluate(Inputs{}))
+	if !strings.Contains(rec.lines[len(rec.lines)-2], "not-observed=") {
+		t.Fatalf("scope line missing: %v", rec.lines)
+	}
+}
+
+func TestValuesAreCappedAndSanitized(t *testing.T) {
+	long := strings.Repeat("x", 5000)
+	rep := Report{Findings: []Finding{{
+		Check: CheckBinDir, Result: ResultUnexpected, Source: SourceConfigFile,
+		Observed: long, Want: "abcdef.0123456789abcdef", Detail: "k " + strings.Repeat("a", 64),
+	}}}
+	rec := render(rep)
+	l := rec.lines[0]
+	if len(l) > 1200 {
+		t.Errorf("line too long: %d", len(l))
+	}
+	if strings.Contains(l, "abcdef.0123456789abcdef") {
+		t.Error("token-shaped value not sanitized")
+	}
+	if strings.Contains(l, strings.Repeat("a", 64)) {
+		t.Error("hex-shaped value not sanitized")
+	}
+}

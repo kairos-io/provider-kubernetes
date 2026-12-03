@@ -39,7 +39,7 @@ linters:
             - "!**/test/e2e/**"
           deny:
             - pkg: os/exec
-              desc: "ADR-1-A1: exec only via kubeadm.{Default,Kubectl,Ctr,Systemctl}Runner or etcdsnapshot.SaveCommand"
+              desc: "ADR-1-A1: exec only via kubeadm.{Default,Kubectl,Ctr,Containerd,Systemctl}Runner or etcdsnapshot.SaveCommand"
         # ADR-20-A1: internal/imagelock is a leaf linked into the root-exec'd
         # image verifier. Fast feedback only; the gate is
         # internal/imagelock/deps_test.go's closure allow-list.

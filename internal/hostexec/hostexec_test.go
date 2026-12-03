@@ -33,7 +33,7 @@ func hostileLookup(key string) (string, bool) {
 }
 
 func TestPathsAreCleanAbsoluteUsrBin(t *testing.T) {
-	want := []string{KubeadmPath, KubectlPath, CtrPath, SystemctlPath, EtcdctlPath}
+	want := []string{KubeadmPath, KubectlPath, CtrPath, SystemctlPath, EtcdctlPath, ContainerdPath}
 	got := Paths()
 	if !slices.Equal(got, want) {
 		t.Fatalf("Paths() = %v, want %v", got, want)
@@ -51,7 +51,7 @@ func TestPathsAreCleanAbsoluteUsrBin(t *testing.T) {
 			t.Errorf("path %q must be under /usr/bin/", p)
 		}
 	}
-	for _, c := range []Command{Kubeadm(nil), Kubectl(nil), Ctr(), Systemctl()} {
+	for _, c := range []Command{Kubeadm(nil), Kubectl(nil), Ctr(), Systemctl(), Containerd()} {
 		if !seen[c.Path] {
 			t.Errorf("builder path %q missing from Paths()", c.Path)
 		}

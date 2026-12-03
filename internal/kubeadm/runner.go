@@ -113,6 +113,12 @@ func CtrRunner() ExecRunner {
 	return newExecRunner(hostexec.Ctr())
 }
 
+// ContainerdRunner returns the runner for the containerd binary, used only for
+// `containerd config dump` by the ADR-20 V7 self-report.
+func ContainerdRunner() ExecRunner {
+	return newExecRunner(hostexec.Containerd())
+}
+
 // SystemctlRunner returns the runner for the base image's systemctl.
 func SystemctlRunner() ExecRunner {
 	return newExecRunner(hostexec.Systemctl())

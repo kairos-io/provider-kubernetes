@@ -33,6 +33,7 @@ import (
 
 	"github.com/kairos-io/provider-kubernetes/internal/hostexec"
 	"github.com/kairos-io/provider-kubernetes/internal/imageverifier"
+	"github.com/kairos-io/provider-kubernetes/internal/verifierreport"
 )
 
 const (
@@ -40,12 +41,12 @@ const (
 	// configuration (`containerd config dump`) rather than the shipped file:
 	// the file is asserted by image_exec_path_test.go and verify-image-files.sh,
 	// while this asserts what the running daemon actually resolved.
-	binContainerd = "/usr/bin/containerd"
+	binContainerd = hostexec.ContainerdPath
 	// legacyVerifierBinDir is containerd's UPSTREAM DEFAULT bin_dir. On Kairos
 	// /opt is persistent and writable, so if an operator ever replaces
 	// /etc/containerd/config.toml wholesale the daemon would execute whatever
 	// lives here, as root, on every pull. It must not be a usable landing site.
-	legacyVerifierBinDir = "/opt/containerd/image-verifier/bin"
+	legacyVerifierBinDir = verifierreport.LegacyBinDir
 	// unpinnedRef is a small image no images.lock lists, used to prove the
 	// mandatory default-allow. The verifier runs on EVERY CRI pull, so if an
 	// unlisted reference were refused, every workload image on the node would
@@ -92,11 +93,13 @@ func TestImageVerifierPinsBundledRefs(t *testing.T) {
 	// under the persistent, writable /opt, which does not merely disable the pin
 	// but turns a root-exec-on-every-pull hook into an attacker-reachable path.
 	dump := execBoundedOut(t, nc, binContainerd, "config", "dump")
-	if !strings.Contains(dump, `bin_dir = '`+imageverifier.BinDir+`'`) &&
-		!strings.Contains(dump, `bin_dir = "`+imageverifier.BinDir+`"`) {
-		t.Fatalf("IR-12 (b): the running daemon's image-verifier bin_dir is not %s; "+
+	// Table-scoped: the dump spells bin_dir twice (the CRI cni table has its own,
+	// empty one), so a whole-text match could read the inert occurrence.
+	binDirFact, _ := verifierreport.ConfigFactFor(verifierreport.CheckBinDir)
+	if got, st := verifierreport.LookupKey(dump, binDirFact.Table, binDirFact.Key); st != verifierreport.LookupFound || got != binDirFact.Want {
+		t.Fatalf("IR-12 (b): the running daemon's image-verifier bin_dir is not %s (lookup status %d, value %q); "+
 			"the pin is not in force on this node\n--- config dump (image-verifier) ---\n%s",
-			imageverifier.BinDir, grepLines(dump, "bin_dir"))
+			imageverifier.BinDir, st, got, grepLines(dump, "bin_dir"))
 	}
 	if out, err := nc.ExecTimeout(verifierProbeTimeout, binTest, "-e", legacyVerifierBinDir); err == nil {
 		t.Fatalf("IR-12 (b): %s EXISTS (%q). It is containerd's default bin_dir and lives on the "+
@@ -114,22 +117,34 @@ func TestImageVerifierPinsBundledRefs(t *testing.T) {
 	// would disable image verification. Asserting the EFFECTIVE values catches a
 	// containerd bump that moves a default; it cannot catch the fallback itself,
 	// which is why (f) exists.
-	for _, want := range []string{
-		"use_local_image_pull = false",
-		"max_concurrent_downloads = 3",
-		"disable_snapshot_annotations = true",
-		"discard_unpacked_layers = false",
-		"image_pull_with_sync_fs = false",
-		// max_verifiers must never be 0: that disables EVERY verifier rather
-		// than capping them, so a "cap it down" edit would turn the control
-		// off silently. Pinning the value also means a future upstream default
-		// change shows up here instead of on a node.
-		"max_verifiers = 10",
-		"per_verifier_timeout = '10s'",
+	//
+	// The list is the SAME table the boot self-report renders from
+	// (verifierreport.ConfigFacts), read table-scoped: max_concurrent_downloads
+	// appears in both the CRI images table (the trigger) and the transfer
+	// service table (inert), and a whole-text match is satisfied by either.
+	for _, f := range verifierreport.ConfigFacts() {
+		if f.Check == verifierreport.CheckBinDir {
+			continue // asserted in (b)
+		}
+		got, st := verifierreport.LookupKey(dump, f.Table, f.Key)
+		if st != verifierreport.LookupFound || got != f.Want {
+			t.Errorf("IR-12 (c): the running daemon reports %s = %q (lookup status %d) in %s, want %q; "+
+				"a CRI pull may be routed around the verifier entirely\n%s",
+				f.Key, got, st, f.Table, f.Want, grepLines(dump, f.Key))
+		}
+	}
+	// Beyond the self-report's table: max_verifiers must never be 0 (that
+	// disables EVERY verifier rather than capping them, so a "cap it down" edit
+	// would turn the control off silently), and pinning per_verifier_timeout
+	// makes a future upstream default change show up here instead of on a node.
+	for _, p := range []struct{ key, want string }{
+		{"max_verifiers", "10"},
+		{"per_verifier_timeout", "10s"},
 	} {
-		if !strings.Contains(dump, want) {
-			t.Errorf("IR-12 (c): the running daemon does not report %q; a CRI pull may be "+
-				"routed around the verifier entirely\n%s", want, grepLines(dump, strings.Fields(want)[0]))
+		got, st := verifierreport.LookupKey(dump, binDirFact.Table, p.key)
+		if st != verifierreport.LookupFound || got != p.want {
+			t.Errorf("IR-12 (c): the running daemon reports %s = %q (lookup status %d), want %q\n%s",
+				p.key, got, st, p.want, grepLines(dump, p.key))
 		}
 	}
 	for _, forbidden := range []string{"registry.mirrors", "registry.configs", "registry.auths"} {
