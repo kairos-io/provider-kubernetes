@@ -558,12 +558,47 @@ directory, and runs it against the shipped `images.lock` three times -- allowing
 an unlisted reference, allowing a bundled one at its attested digest, and
 refusing it at another -- so a build that silently failed open cannot ship.
 
-**The severity stays Medium rather than Low** until one thing also ships: a
-reconcile-time self-report of whether the control is actually in force on *this*
-node (the effective `bin_dir`, that directory's contents, `use_local_image_pull`,
-and any active deprecated-registry fallback). Until then an operator who turns it
-off gets no signal from the provider, and a control that may be off without
-saying so should not be scored as though it were on.
+**The severity is Low rather than Medium**, because a node now reports what the
+provider could observe about this control at every boot. The
+`provider-kubernetes-image-import` unit logs one `verifier-report:` line per
+observed fact -- the configured `bin_dir` and that directory's single entry, the
+verifier plugin's own `max_verifiers` and `per_verifier_timeout`, whether the
+plugin is listed in `disabled_plugins`, the CRI image-pull settings that route a
+pull around every verifier, whether the running daemon reports a
+deprecated-registry fallback, and whether containerd's default `bin_dir` under
+the persistent `/opt` exists -- each tagged with the instrument it came from and
+one of `ok` / `unexpected` / `unobserved`.
+
+Read it for what it is. It is a list of observations, not a verdict: nothing in
+it shows that any individual pull was routed through the verifier, and
+`unexpected=0` is not evidence that the pin was applied to anything. The
+settings come from `containerd config dump`, which re-reads
+`/etc/containerd/config.toml` rather than asking the daemon, so each such fact
+is reported `unobserved` unless the file can be shown to predate containerd's
+start -- doubt is never reported as `ok`. That check compares file and process
+timestamps, so it catches an accident, not tampering: anyone who can edit the
+config can also reset its mtime. An `unexpected` fact logs at error level and
+`unobserved` at warning; neither changes the unit's exit code, and the report
+cannot fail a boot.
+
+```sh
+sudo journalctl -u provider-kubernetes-image-import --no-pager | grep verifier-report:
+```
+
+Grep the prefix rather than filtering by priority: the most dangerous state this
+report can be in -- a config edited after containerd started, so the file no
+longer describes the running daemon -- is reported `unobserved` at warning, not
+error.
+
+Two of those facts exist because the first implementation did not have them, and
+the gap was measured rather than argued. `max_verifiers = 0` is a one-token edit
+in the verifier plugin's own table (upstream compares `(i+1) > max_verifiers`, so
+zero skips the first entry too, disabling every verifier), and adding the plugin
+to `disabled_plugins` has the same effect while `containerd config dump` still
+renders the table. On a live node, either one left a pull of a bundled reference
+at a drifted digest SUCCEEDING while the report read `ok` for every fact it then
+had. A self-report blind to the off-switches in its own control's configuration
+is worse than no report, because it reads as reassurance.
 - **`etcdctl` and `etcdutl`** are not downloaded separately: they are extracted
   from that verified etcd image, so they come from an attested digest and match
   the etcd version kubeadm deploys. CI checks that the shipped `/usr/bin` binaries
