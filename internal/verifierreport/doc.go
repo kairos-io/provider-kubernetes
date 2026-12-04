@@ -41,11 +41,15 @@
 // default-is-false: a silent default is the whole hazard.
 //
 // SECRETS. `containerd config dump` renders registry usernames, passwords and
-// auth blobs in cleartext. The dump text never reaches a log line, status
-// field, file or error message on any path, including parse failure (which logs
-// the byte count and the key being looked for, nothing else). Instrument errors
-// are reduced to a closed Failure enum before they leave Collect, and
-// deprecation IDs are never echoed: the report prints its own three literals.
+// auth blobs in cleartext. The only dump-derived text that reaches a line is
+// the value of a REQUESTED key read from its own expected table (that scalar is
+// the report's purpose), after kubeadm.Sanitize, the 256-byte cap and %q.
+// Everything else is dropped and reduced to a closed status: other tables,
+// other keys, stderr, runner error text, and over-cap or unparseable output
+// (parse failure logs the byte count and the key being looked for, nothing
+// else). Instrument errors are reduced to a closed Failure enum before they
+// leave Collect, and deprecation IDs are never echoed: the report prints its
+// own three literals.
 // Every value that does reach a line goes through kubeadm.Sanitize, is capped
 // at 256 bytes and is %q-quoted. That is the deliberate contrast with ADR-20's
 // decision NOT to sanitize the verifier's refusal message, where Sanitize would

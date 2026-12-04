@@ -1,6 +1,9 @@
 package imagelock
 
-import "errors"
+import (
+	"errors"
+	"slices"
+)
 
 // Reason is the closed set of reasons an entry, or the whole bundle, was
 // refused (ADR-16-A2 decision 8). The enum is declared here but covers more
@@ -30,6 +33,16 @@ const (
 	ReasonCtrFailed    Reason = "ctr-failed"
 	ReasonDeadline     Reason = "deadline"
 )
+
+// knownReasons is the closed enum as a list: the single membership source for
+// NewRefusal's validation. Adding a Reason constant means adding it here, and
+// TestKnownReasonsMatchesDeclaredConstants fails if the two drift.
+var knownReasons = []Reason{
+	ReasonDirUnsafe, ReasonAnchorUnsafe, ReasonLockMissing, ReasonLockInvalid,
+	ReasonMissing, ReasonSymlink, ReasonNotRegular, ReasonOwner, ReasonMode,
+	ReasonSize, ReasonDevice, ReasonTarStructure, ReasonManifest,
+	ReasonConfigDigest, ReasonCtrFailed, ReasonDeadline,
+}
 
 // bundleError is a whole-bundle refusal (as opposed to a single entry): the
 // directory walk, the anchor, or images.lock itself is unsafe or unreadable.
@@ -63,11 +76,22 @@ func Refusal(err error) (Reason, string, bool) {
 // not-regular) would silently collapse into dir-unsafe in the journal and in
 // status with no test failing.
 //
-// Exporting it costs nothing in trust: a refusal is a FAILURE signal, so a
-// forged one can only make an import or a check fail, never succeed. The
-// bundleError type itself stays unexported, so a refusal still cannot be
-// constructed with a reason outside the closed Reason enum.
+// A refusal is a FAILURE signal, and for imageimport a forged one can only make
+// an import fail, never succeed. That is NOT true of every consumer: in
+// cmd/provider-kubernetes-image-verifier any non-ErrNotBundled error from
+// LoadPins ALLOWS the pull (fail-open), so a refusal synthesized on that path
+// would silently switch the control off. There is no runtime injection path
+// today; TestNewRefusalIsReferencedOnlyFromTests keeps it that way, so this is
+// a hazard for future code, not a present vulnerability.
+//
+// The bundleError type stays unexported, and the reason is validated against
+// knownReasons: a value outside the enum is replaced by ReasonDirUnsafe (the
+// same value doImport falls back to for an unrecognized error), never carried
+// into journal lines or status fields.
 func NewRefusal(reason Reason, detail string) error {
+	if !slices.Contains(knownReasons, reason) {
+		reason = ReasonDirUnsafe
+	}
 	return &bundleError{reason: reason, detail: detail}
 }
 

@@ -5,7 +5,7 @@ import "github.com/kairos-io/provider-kubernetes/internal/imageverifier"
 // Check names one observed fact. The set is closed.
 type Check string
 
-// The nine observed facts, in report order.
+// The eleven observed facts, in report order.
 const (
 	CheckBinDir                     Check = "bin_dir"
 	CheckBinDirEntry                Check = "bin_dir_entry"
@@ -16,6 +16,9 @@ const (
 	CheckImagePullWithSyncFS        Check = "image_pull_with_sync_fs"
 	CheckRegistryDeprecations       Check = "registry_deprecations"
 	CheckLegacyBinDir               Check = "legacy_bin_dir"
+	CheckMaxVerifiers               Check = "max_verifiers"
+	CheckPerVerifierTimeout         Check = "per_verifier_timeout"
+	CheckVerifierPluginNotDisabled  Check = "verifier_plugin_not_disabled"
 )
 
 // Result is the closed outcome vocabulary of one observation. There is
@@ -59,6 +62,14 @@ const (
 	TableCRIImages = "plugins.'io.containerd.cri.v1.images'"
 )
 
+// VerifierPluginID is the containerd plugin id of the bindir image verifier. A
+// copy of it in the root disabled_plugins array turns the control off while the
+// explicit plugin table still renders in the dump.
+const (
+	VerifierPluginID   = "io.containerd.image-verifier.v1.bindir"
+	DisabledPluginsKey = "disabled_plugins"
+)
+
 // Filesystem locations. LegacyBinDir is containerd's upstream default bin_dir:
 // on Kairos /opt is persistent and writable.
 const (
@@ -82,6 +93,10 @@ type ConfigFact struct {
 // DIRECTORY, imageverifier.BinDir, not the installed file path.
 var configFacts = []ConfigFact{
 	{CheckBinDir, TableBinDir, "bin_dir", imageverifier.BinDir},
+	// max_verifiers = 0 disables every verifier (upstream skips entry i when
+	// i+1 > max_verifiers), so the plugin table's other two keys are facts too.
+	{CheckMaxVerifiers, TableBinDir, "max_verifiers", "10"},
+	{CheckPerVerifierTimeout, TableBinDir, "per_verifier_timeout", "10s"},
 	{CheckUseLocalImagePull, TableCRIImages, "use_local_image_pull", "false"},
 	// The CRI images table ONLY: the transfer-service table repeats this key
 	// with the same default, and is not the trigger.

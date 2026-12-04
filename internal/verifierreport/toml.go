@@ -279,3 +279,104 @@ func bracketSpan(raw string, lines []string, at int) int {
 	}
 	return j - at
 }
+
+// RootArrayContains reports whether the top-level (before any table header)
+// array named key contains needle as a quoted string member. It exists because
+// LookupKey is a scalar, table-scoped lookup and deliberately cannot address the
+// root table or arrays; this helper is the separate, narrow path for the one
+// root array the report reads (disabled_plugins). Both quote styles are
+// accepted and the array may span lines. LookupFound means the key occurs once
+// as an array and the bool is the answer; any other status carries false and
+// must be rendered as doubt, never as "not contained".
+func RootArrayContains(doc, key, needle string) (bool, LookupStatus) {
+	var (
+		hits    int
+		members []string
+		malform bool
+	)
+	lines := strings.Split(doc, "\n")
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSpace(strings.TrimSuffix(lines[i], "\r"))
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		if line[0] == '[' {
+			break // the root table ends at the first header
+		}
+		name, rest, ok := scanKeyPath(line, '=')
+		if !ok || len(rest) == 0 || rest[0] != '=' {
+			continue
+		}
+		raw := strings.TrimSpace(rest[1:])
+		_, _, consumed := scanValue(raw, lines, i)
+		span := append([]string{raw}, lines[i+1:i+consumed+1]...)
+		i += consumed
+		if len(name) != 1 || name[0] != key {
+			continue
+		}
+		hits++
+		if raw == "" || raw[0] != '[' {
+			malform = true
+			continue
+		}
+		var m []string
+		m, malform = arrayStrings(strings.Join(span, "\n"))
+		members = m
+	}
+	switch {
+	case hits == 0:
+		return false, LookupAbsent
+	case hits > 1:
+		return false, LookupAmbiguous
+	case malform:
+		return false, LookupMalformed
+	}
+	return slices.Contains(members, needle), LookupFound
+}
+
+// arrayStrings extracts the quoted string members of one array literal that
+// starts at s[0]=='['. It reports malformed for an unterminated string, an
+// unterminated array, or a member that is not a string.
+func arrayStrings(s string) (out []string, malformed bool) {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '#':
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+		case '[':
+			depth++
+			if depth > 1 {
+				return nil, true
+			}
+		case ']':
+			depth--
+			if depth == 0 {
+				return out, false
+			}
+		case '\'':
+			j := strings.IndexByte(s[i+1:], '\'')
+			if j < 0 {
+				return nil, true
+			}
+			out = append(out, s[i+1:i+1+j])
+			i += j + 1
+		case '"':
+			end, ok := closingDoubleQuote(s, i)
+			if !ok {
+				return nil, true
+			}
+			u, err := strconv.Unquote(s[i : end+1])
+			if err != nil {
+				return nil, true
+			}
+			out = append(out, u)
+			i = end
+		case ',', ' ', '\t', '\n', '\r':
+		default:
+			return nil, true
+		}
+	}
+	return nil, true
+}

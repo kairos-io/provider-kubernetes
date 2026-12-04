@@ -15,7 +15,11 @@ import (
 type Failure string
 
 const (
-	FailureNone      Failure = ""
+	// FailureNotRun is the zero value: nothing was run or nothing was recorded.
+	// It must never read as success, so an Inputs{} renders no ok finding.
+	FailureNotRun Failure = ""
+	// FailureNone is set explicitly, only by a clean exit 0 within bounds.
+	FailureNone      Failure = "none"
 	FailureAbsent    Failure = "binary-absent"
 	FailureTimeout   Failure = "timeout"
 	FailureExit      Failure = "non-zero-exit"
@@ -188,6 +192,7 @@ func Evaluate(in Inputs) Report {
 		}
 		fs = append(fs, evalConfigFact(f, in, gateOK, gateDetail))
 	}
+	fs = append(fs, evalPluginNotDisabled(in, gateOK, gateDetail))
 	fs = append(fs, evalDeprecations(in.Deprecations), evalLegacy(in.LegacyBinDir))
 
 	for i := range fs {
@@ -322,6 +327,35 @@ func evalConfigFact(f ConfigFact, in Inputs, gateOK bool, gateDetail string) Fin
 	default:
 		out.Detail = fmt.Sprintf("key %s in table %s has a value that is not a recognized scalar (dump bytes=%d)",
 			f.Key, f.Table, len(in.Dump.Stdout))
+	}
+	return out
+}
+
+func evalPluginNotDisabled(in Inputs, gateOK bool, gateDetail string) Finding {
+	out := Finding{
+		Check: CheckVerifierPluginNotDisabled, Source: SourceConfigFile,
+		Want: "not-listed", Result: ResultUnobserved,
+	}
+	if !gateOK {
+		out.Detail = gateDetail
+		return out
+	}
+	listed, st := RootArrayContains(in.Dump.Stdout, DisabledPluginsKey, VerifierPluginID)
+	switch st {
+	case LookupFound:
+		if listed {
+			out.Result, out.Observed = ResultUnexpected, "listed"
+			out.Detail = "containerd is configured not to load the image-verifier plugin at all, so no verifier runs on any pull"
+			return out
+		}
+		out.Result, out.Observed = ResultOK, "not-listed"
+		out.Detail = "the top-level " + DisabledPluginsKey + " array does not name the image-verifier plugin"
+	case LookupAbsent:
+		out.Detail = fmt.Sprintf("top-level key %s was not found (dump bytes=%d); an absent key is not read as its default",
+			DisabledPluginsKey, len(in.Dump.Stdout))
+	default:
+		out.Detail = fmt.Sprintf("top-level key %s is ambiguous or not a recognized array of strings (dump bytes=%d)",
+			DisabledPluginsKey, len(in.Dump.Stdout))
 	}
 	return out
 }

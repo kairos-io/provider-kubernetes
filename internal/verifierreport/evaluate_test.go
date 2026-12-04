@@ -1,31 +1,33 @@
 package verifierreport
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/kairos-io/provider-kubernetes/internal/imageverifier"
 )
 
-func TestEvaluateAllGoodIsNineOK(t *testing.T) {
+func TestEvaluateAllGoodIsTwelveOK(t *testing.T) {
 	r := Evaluate(goodInputs())
-	if len(r.Findings) != 9 || r.Summary.Facts != 9 {
-		t.Fatalf("want nine facts, got %d", len(r.Findings))
+	if len(r.Findings) != 12 || r.Summary.Facts != 12 {
+		t.Fatalf("want twelve facts, got %d", len(r.Findings))
 	}
 	for _, f := range r.Findings {
 		if f.Result != ResultOK {
 			t.Errorf("%s = %s (%s), want ok", f.Check, f.Result, f.Detail)
 		}
 	}
-	want := []Check{CheckBinDir, CheckBinDirEntry, CheckUseLocalImagePull, CheckMaxConcurrentDownloads,
+	want := []Check{CheckBinDir, CheckMaxVerifiers, CheckPerVerifierTimeout, CheckBinDirEntry,
+		CheckUseLocalImagePull, CheckMaxConcurrentDownloads,
 		CheckDisableSnapshotAnnotations, CheckDiscardUnpackedLayers, CheckImagePullWithSyncFS,
-		CheckRegistryDeprecations, CheckLegacyBinDir}
+		CheckVerifierPluginNotDisabled, CheckRegistryDeprecations, CheckLegacyBinDir}
 	for i, c := range want {
 		if r.Findings[i].Check != c {
 			t.Fatalf("position %d is %s, want %s", i, r.Findings[i].Check, c)
 		}
 	}
-	if r.Summary.OK != 9 || r.Summary.Level() != LevelInfo || r.Summary.Dump != "ok" || r.Summary.Deprecations != "ok" {
+	if r.Summary.OK != 12 || r.Summary.Level() != LevelInfo || r.Summary.Dump != "ok" || r.Summary.Deprecations != "ok" {
 		t.Fatalf("summary = %+v", r.Summary)
 	}
 }
@@ -98,6 +100,28 @@ func evalMutations() []mutation {
 		{"sync_fs true", CheckImagePullWithSyncFS, ResultUnexpected, cri("image_pull_with_sync_fs", "true")},
 		{"sync_fs absent", CheckImagePullWithSyncFS, ResultUnobserved, cri("image_pull_with_sync_fs", "\x00")},
 
+		{"max_verifiers zero", CheckMaxVerifiers, ResultUnexpected, func(in *Inputs) {
+			in.Dump.Stdout = strings.Replace(in.Dump.Stdout, "max_verifiers = 10", "max_verifiers = 0", 1)
+		}},
+		{"max_verifiers absent", CheckMaxVerifiers, ResultUnobserved, func(in *Inputs) { in.Dump.Stdout = strings.Replace(in.Dump.Stdout, "max_verifiers = 10", "", 1) }},
+		{"per_verifier_timeout changed", CheckPerVerifierTimeout, ResultUnexpected, func(in *Inputs) {
+			in.Dump.Stdout = strings.Replace(in.Dump.Stdout, "per_verifier_timeout = '10s'", "per_verifier_timeout = '1ns'", 1)
+		}},
+		{"per_verifier_timeout absent", CheckPerVerifierTimeout, ResultUnobserved, func(in *Inputs) {
+			in.Dump.Stdout = strings.Replace(in.Dump.Stdout, "per_verifier_timeout = '10s'", "", 1)
+		}},
+		{"plugin disabled (single quoted)", CheckVerifierPluginNotDisabled, ResultUnexpected, func(in *Inputs) {
+			in.Dump.Stdout = strings.Replace(in.Dump.Stdout, "disabled_plugins = ['io.containerd.internal.v1.opt']", "disabled_plugins = ['io.containerd.image-verifier.v1.bindir', 'io.containerd.internal.v1.opt']", 1)
+		}},
+		{"plugin disabled (multi-line double quoted)", CheckVerifierPluginNotDisabled, ResultUnexpected, func(in *Inputs) {
+			in.Dump.Stdout = strings.Replace(in.Dump.Stdout, "disabled_plugins = ['io.containerd.internal.v1.opt']", "disabled_plugins = [\n  \"io.containerd.internal.v1.opt\", # c\n  \"io.containerd.image-verifier.v1.bindir\",\n]", 1)
+		}},
+		{"disabled_plugins absent", CheckVerifierPluginNotDisabled, ResultUnobserved, func(in *Inputs) {
+			in.Dump.Stdout = strings.Replace(in.Dump.Stdout, "disabled_plugins = ['io.containerd.internal.v1.opt']", "", 1)
+		}},
+		{"disabled_plugins not an array", CheckVerifierPluginNotDisabled, ResultUnobserved, func(in *Inputs) {
+			in.Dump.Stdout = strings.Replace(in.Dump.Stdout, "disabled_plugins = ['io.containerd.internal.v1.opt']", "disabled_plugins = 'x'", 1)
+		}},
 		{"deprecation mirrors", CheckRegistryDeprecations, ResultUnexpected, func(in *Inputs) {
 			in.Deprecations.Stdout = "ID  LAST OCCURRENCE  MESSAGE\n" + deprecationMirrors + " now msg\n"
 		}},
@@ -127,7 +151,8 @@ func TestEvaluateEveryFactReachesAllThreeResults(t *testing.T) {
 	seen := map[Check]map[Result]bool{}
 	for _, c := range []Check{CheckBinDir, CheckBinDirEntry, CheckUseLocalImagePull, CheckMaxConcurrentDownloads,
 		CheckDisableSnapshotAnnotations, CheckDiscardUnpackedLayers, CheckImagePullWithSyncFS,
-		CheckRegistryDeprecations, CheckLegacyBinDir} {
+		CheckRegistryDeprecations, CheckLegacyBinDir, CheckMaxVerifiers, CheckPerVerifierTimeout,
+		CheckVerifierPluginNotDisabled} {
 		seen[c] = map[Result]bool{ResultOK: Evaluate(goodInputs()).Findings != nil}
 	}
 	for _, m := range evalMutations() {
@@ -142,7 +167,8 @@ func TestEvaluateEveryFactReachesAllThreeResults(t *testing.T) {
 			seen[m.check][got.Result] = true
 			// The mutation must not leak into any other fact's result.
 			for _, f := range r.Findings {
-				if f.Check != m.check && f.Result != ResultOK {
+				sameTable := m.name == "bin_dir table missing" && (f.Check == CheckMaxVerifiers || f.Check == CheckPerVerifierTimeout)
+				if f.Check != m.check && !sameTable && f.Result != ResultOK {
 					t.Errorf("mutating %s changed %s to %s", m.check, f.Check, f.Result)
 				}
 			}
@@ -169,8 +195,8 @@ func TestBinDirWantIsTheDirectoryNotTheInstalledFile(t *testing.T) {
 
 func TestSharedTableIsTableScopedAndCopied(t *testing.T) {
 	facts := ConfigFacts()
-	if len(facts) != 6 {
-		t.Fatalf("want six config-file facts, got %d", len(facts))
+	if len(facts) != 8 {
+		t.Fatalf("want eight table-scoped config-file facts, got %d", len(facts))
 	}
 	for _, f := range facts {
 		if f.Table == "" || f.Key == "" || f.Want == "" {
@@ -222,9 +248,11 @@ func TestUnobservedNeverRendersOKAndFailureModesNeverReachOK(t *testing.T) {
 		{"dump timeout", func(in *Inputs) { in.Dump = ExecOutput{Failure: FailureTimeout} }},
 		{"dump over cap", func(in *Inputs) { in.Dump = ExecOutput{Failure: FailureOutputCap} }},
 		{"dump other failure", func(in *Inputs) { in.Dump = ExecOutput{Failure: FailureOther} }},
-		{"dump does not parse", func(in *Inputs) { in.Dump = ExecOutput{Stdout: "\x00\x01 not toml [[[ ="} }},
-		{"dump empty with exit 0", func(in *Inputs) { in.Dump = ExecOutput{} }},
-		{"keys absent", func(in *Inputs) { in.Dump = ExecOutput{Stdout: "[plugins.'io.containerd.cri.v1.images']\n"} }},
+		{"dump does not parse", func(in *Inputs) { in.Dump = ExecOutput{Failure: FailureNone, Stdout: "\x00\x01 not toml [[[ ="} }},
+		{"dump empty with exit 0", func(in *Inputs) { in.Dump = ExecOutput{Failure: FailureNone} }},
+		{"keys absent", func(in *Inputs) {
+			in.Dump = ExecOutput{Failure: FailureNone, Stdout: "[plugins.'io.containerd.cri.v1.images']\n"}
+		}},
 		{"keys ambiguous", func(in *Inputs) {
 			in.Dump.Stdout = dumpText(criDefaults(), imageverifier.BinDir,
 				"use_local_image_pull = false", "max_concurrent_downloads = 3",
@@ -247,7 +275,7 @@ func TestUnobservedNeverRendersOKAndFailureModesNeverReachOK(t *testing.T) {
 			rep := Evaluate(in)
 			rec := render(rep)
 			for i, f := range rep.Findings {
-				if m.name == "keys ambiguous" && f.Check == CheckBinDir {
+				if m.name == "keys ambiguous" && (f.Check == CheckBinDir || f.Check == CheckMaxVerifiers || f.Check == CheckPerVerifierTimeout) {
 					continue // that mode duplicates only the CRI table's keys
 				}
 				if cfg[f.Check] && f.Result == ResultOK {
@@ -283,11 +311,11 @@ func TestDeprecations(t *testing.T) {
 		mustHave  []string
 		mustNotIn []string
 	}{
-		{"empty and exit 0", ExecOutput{}, ResultOK, "none-reported", []string{"no cri-registry-mirrors/configs/auths deprecation was reported by the running daemon"}, nil},
+		{"empty and exit 0", ExecOutput{Failure: FailureNone}, ResultOK, "none-reported", []string{"no cri-registry-mirrors/configs/auths deprecation was reported by the running daemon"}, nil},
 		{"empty and exit 1", ExecOutput{Failure: FailureExit}, ResultUnobserved, "", nil, nil},
-		{"one id", ExecOutput{Stdout: "ID\tLAST OCCURRENCE\tMESSAGE\n" + deprecationMirrors + "\t1s\tSECRET-COLUMN\n"}, ResultUnexpected, "cri-registry-mirrors", nil, []string{"SECRET-COLUMN", "io.containerd.deprecation"}},
-		{"two ids", ExecOutput{Stdout: deprecationConfigs + " a\n" + deprecationAuths + " b\n"}, ResultUnexpected, "cri-registry-configs,cri-registry-auths", nil, nil},
-		{"unrelated deprecation", ExecOutput{Stdout: "io.containerd.deprecation/pull-schema-1-image x y\n"}, ResultOK, "none-reported", nil, nil},
+		{"one id", ExecOutput{Failure: FailureNone, Stdout: "ID\tLAST OCCURRENCE\tMESSAGE\n" + deprecationMirrors + "\t1s\tSECRET-COLUMN\n"}, ResultUnexpected, "cri-registry-mirrors", nil, []string{"SECRET-COLUMN", "io.containerd.deprecation"}},
+		{"two ids", ExecOutput{Failure: FailureNone, Stdout: deprecationConfigs + " a\n" + deprecationAuths + " b\n"}, ResultUnexpected, "cri-registry-configs,cri-registry-auths", nil, nil},
+		{"unrelated deprecation", ExecOutput{Failure: FailureNone, Stdout: "io.containerd.deprecation/pull-schema-1-image x y\n"}, ResultOK, "none-reported", nil, nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -426,10 +454,10 @@ func TestLineShapeLevelsAndOrdering(t *testing.T) {
 	in := goodInputs()
 	rep := Evaluate(in)
 	rec := render(rep)
-	if len(rec.lines) != 11 {
-		t.Fatalf("want 9 facts + scope + summary, got %d lines", len(rec.lines))
+	if len(rec.lines) != 14 {
+		t.Fatalf("want 12 facts + scope + summary, got %d lines", len(rec.lines))
 	}
-	for i, l := range rec.lines[:9] {
+	for i, l := range rec.lines[:12] {
 		if !strings.HasPrefix(l, "verifier-report: check=") || !strings.Contains(l, " result=ok source=") {
 			t.Errorf("line %d malformed: %s", i, l)
 		}
@@ -442,15 +470,15 @@ func TestLineShapeLevelsAndOrdering(t *testing.T) {
 			t.Errorf("ok line at level %d", rec.levels[i])
 		}
 	}
-	scope := rec.lines[9]
+	scope := rec.lines[12]
 	for _, clause := range []string{"individual pull was routed through the verifier", "fallback condition a future containerd release may add",
-		"ctr images pull --local", "ctr content fetch", "ctr images tag", "boot ctr images import", "never re-pulled"} {
+		"ctr images pull --local", "ctr content fetch", "ctr images tag", "boot ctr images import", "never re-pulled", "(5) whether containerd has the bindir image-verifier plugin loaded at all"} {
 		if !strings.Contains(scope, clause) {
 			t.Errorf("scope line missing %q", clause)
 		}
 	}
-	last := rec.lines[10]
-	if !strings.HasPrefix(last, "verifier-report: summary facts=9 ok=9 unexpected=0 unobserved=0 dump=ok deprecations=ok note=") {
+	last := rec.lines[13]
+	if !strings.HasPrefix(last, "verifier-report: summary facts=12 ok=12 unexpected=0 unobserved=0 dump=ok deprecations=ok note=") {
 		t.Errorf("summary = %s", last)
 	}
 
@@ -490,5 +518,76 @@ func TestValuesAreCappedAndSanitized(t *testing.T) {
 	}
 	if strings.Contains(l, strings.Repeat("a", 64)) {
 		t.Error("hex-shaped value not sanitized")
+	}
+}
+
+func TestSecretBoundaryRequestedScalarEchoedOthersNot(t *testing.T) {
+	const secret = "s3cr3t-PLANTED-VALUE"
+	// Half one: a secret that IS the scalar of a requested key in its expected
+	// table is echoed (sanitized and capped), because that value is the report.
+	in := goodInputs()
+	in.Dump.Stdout = dumpText(criDefaults(), secret)
+	rec := render(Evaluate(in))
+	want := fmt.Sprintf("observed=%q", safeValue(secret))
+	found := false
+	for _, l := range rec.lines {
+		if strings.Contains(l, "check=bin_dir ") && strings.Contains(l, want) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the requested scalar must be echoed as %s: %v", want, rec.lines)
+	}
+	// The cap applies to what is echoed.
+	in.Dump.Stdout = dumpText(criDefaults(), strings.Repeat("y", 5000))
+	for _, l := range render(Evaluate(in)).lines {
+		if len(l) > 1500 {
+			t.Errorf("echoed value not capped: %d bytes", len(l))
+		}
+	}
+	// Half two: the same secret in registry.auths and in an unrelated table
+	// that even repeats a requested key name is never echoed.
+	in = goodInputs()
+	in.Dump.Stdout = goodDump() +
+		"\n[plugins.'io.containerd.other']\n  bin_dir = '" + secret + "'\n  use_local_image_pull = '" + secret + "'\n" +
+		"\n[plugins.'io.containerd.cri.v1.images'.registry.auths.'r']\n  password = '" + secret + "'\n"
+	for _, l := range render(Evaluate(in)).lines {
+		if strings.Contains(l, secret) {
+			t.Errorf("secret from a non-requested table reached a line: %s", l)
+		}
+	}
+}
+
+func TestEvaluateZeroInputsHasNoOKFinding(t *testing.T) {
+	rep := Evaluate(Inputs{})
+	for _, f := range rep.Findings {
+		if f.Result == ResultOK {
+			t.Errorf("Evaluate(Inputs{}) rendered ok for %s: %+v", f.Check, f)
+		}
+	}
+	if rep.Summary.OK != 0 {
+		t.Errorf("summary ok = %d, want 0", rep.Summary.OK)
+	}
+}
+
+func TestEveryFixedDetailSurvivesTheValueCap(t *testing.T) {
+	var all []Inputs
+	for _, m := range evalMutations() {
+		in := goodInputs()
+		m.mutate(&in)
+		all = append(all, in)
+	}
+	all = append(all, goodInputs(), Inputs{})
+	for _, f := range []Failure{FailureAbsent, FailureExit, FailureTimeout, FailureOutputCap, FailureOther} {
+		in := goodInputs()
+		in.Dump, in.Deprecations = ExecOutput{Failure: f}, ExecOutput{Failure: f}
+		all = append(all, in)
+	}
+	for i, in := range all {
+		for _, f := range Evaluate(in).Findings {
+			if safeValue(f.Detail) != f.Detail {
+				t.Errorf("input %d: %s detail altered by safeValue (len %d): %q", i, f.Check, len(f.Detail), f.Detail)
+			}
+		}
 	}
 }

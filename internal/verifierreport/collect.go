@@ -96,7 +96,6 @@ func logrusLogf(level Level, format string, args ...any) {
 // never retries or sleeps, is bounded by TotalBudget, and recovers any panic.
 // A self-report that can fail a boot is a worse bug than the one it reports.
 func ObserveAndLog(ctx context.Context, opts Options) {
-	opts = opts.withDefaults()
 	defer func() {
 		if r := recover(); r != nil {
 			// Same reasoning as the verifier's own guard. The value is
@@ -105,6 +104,7 @@ func ObserveAndLog(ctx context.Context, opts Options) {
 			opts.Logf(LevelError, "verifier-report: panicked (%v); continuing", safeValue(fmt.Sprint(r)))
 		}
 	}()
+	opts = opts.withDefaults()
 	ctx, cancel := context.WithTimeout(ctx, TotalBudget)
 	defer cancel()
 	Log(Evaluate(Collect(ctx, opts)), opts.Logf)
@@ -117,8 +117,14 @@ func ObserveAndLog(ctx context.Context, opts Options) {
 func Collect(ctx context.Context, opts Options) Inputs {
 	opts = opts.withDefaults()
 	var in Inputs
-	in.Freshness = collectFreshness(ctx, opts)
+	// ORDER MATTERS: the dump is taken BEFORE the freshness reads. The config
+	// mtime must be sampled at or after the dump, so any write that could have
+	// influenced the dump has mtime >= the sample time > the daemon's start and
+	// the freshness gate closes. Sampling the mtime first would let a write
+	// landing between the two reads appear in the dump but not in the mtime, and
+	// the gate would pass on a config the running daemon predates. Do not swap.
 	in.Dump = runBounded(ctx, opts.Containerd, "config", "dump")
+	in.Freshness = collectFreshness(ctx, opts)
 	in.Deprecations = runBounded(ctx, opts.Ctr, "deprecations", "list")
 	in.BinDir = lstatDir(opts.BinDir, true)
 	in.LegacyBinDir = lstatDir(opts.LegacyBinDir, false)
@@ -149,7 +155,7 @@ func runBounded(ctx context.Context, r kubeadm.Runner, args ...string) ExecOutpu
 	if len(res.Stdout) > maxOutputBytes {
 		return ExecOutput{Failure: FailureOutputCap}
 	}
-	return ExecOutput{Stdout: res.Stdout}
+	return ExecOutput{Stdout: res.Stdout, Failure: FailureNone}
 }
 
 func collectFreshness(ctx context.Context, o Options) Freshness {

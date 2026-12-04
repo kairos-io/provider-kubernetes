@@ -28,7 +28,8 @@ const (
 	ScopeNote = "this report does not observe: (1) whether any individual pull was routed through the verifier; " +
 		"(2) any fallback condition a future containerd release may add; " +
 		"(3) pulls that are not CRI or transfer-service pulls (ctr images pull --local, ctr content fetch, ctr images tag, the boot ctr images import); " +
-		"(4) images already in the local store, which are never re-pulled"
+		"(4) images already in the local store, which are never re-pulled; " +
+		"(5) whether containerd has the bindir image-verifier plugin loaded at all"
 )
 
 // safeValue prepares a value for a line. Values here are operator-controlled

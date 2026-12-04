@@ -45,6 +45,18 @@ func TestVerifierClosureIsAnAllowList_VerifierMustNotImportImageimport(t *testin
 		"version",
 	}
 
+	// We ship amd64 and arm64: a file selected only on one of them must not
+	// slip into the root-exec'd closure unseen, so check each target.
+	for _, arch := range []string{"amd64", "arm64"} {
+		t.Run(arch, func(t *testing.T) { checkVerifierClosure(t, arch, want) })
+	}
+}
+
+func checkVerifierClosure(t *testing.T, arch string, want []string) {
+	t.Helper()
+	ctx := build.Default
+	ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled = "linux", arch, false
+
 	nonStd := map[string]bool{}
 	direct := map[string]bool{}
 	seen := map[string]bool{}
@@ -55,9 +67,9 @@ func TestVerifierClosureIsAnAllowList_VerifierMustNotImportImageimport(t *testin
 		}
 		seen[importPath] = true
 		rel := strings.TrimPrefix(importPath, modulePath+"/")
-		pkg, err := build.ImportDir(filepath.Join(moduleRoot, filepath.FromSlash(rel)), 0)
+		pkg, err := ctx.ImportDir(filepath.Join(moduleRoot, filepath.FromSlash(rel)), 0)
 		if err != nil {
-			t.Fatalf("build.ImportDir(%s): %v", rel, err)
+			t.Fatalf("ImportDir(%s) for %s: %v", rel, arch, err)
 		}
 		for _, imp := range pkg.Imports {
 			direct[imp] = true
@@ -80,10 +92,10 @@ func TestVerifierClosureIsAnAllowList_VerifierMustNotImportImageimport(t *testin
 	}
 	sort.Strings(got)
 	if !slices.Equal(got, want) {
-		t.Errorf("verifier non-stdlib closure = %v, want exactly %v.\n"+
+		t.Errorf("verifier non-stdlib closure (%s) = %v, want exactly %v.\n"+
 			"cmd/provider-kubernetes-image-verifier runs as root on every image pull and must not import "+
 			"internal/imageimport (or anything that drags in internal/kubeadm, os/exec, archive/tar or logrus); "+
-			"the images.lock reader lives in the leaf package internal/imagelock for this reason.", got, want)
+			"the images.lock reader lives in the leaf package internal/imagelock for this reason.", arch, got, want)
 	}
 	for _, banned := range []string{"os/exec", "archive/tar", "github.com/sirupsen/logrus"} {
 		if direct[banned] {
@@ -144,6 +156,13 @@ func TestSeamsAreNeverAssignedInProductionCode(t *testing.T) {
 				}
 			case *ast.IncDecStmt:
 				report(x.X, x.Pos())
+			case *ast.RangeStmt:
+				if x.Key != nil {
+					report(x.Key, x.Pos())
+				}
+				if x.Value != nil {
+					report(x.Value, x.Pos())
+				}
 			case *ast.UnaryExpr:
 				// Taking the address would let something assign through it.
 				if x.Op == token.AND {
@@ -216,6 +235,29 @@ func TestExportedSurfaceAllowList(t *testing.T) {
 		"Refusal",
 		"VerifiedBy",
 		"Walk",
+		"Bundle.Close",
+		"Bundle.LockData",
+		"Bundle.Notes",
+		"Bundle.OpenTarball",
+		"Bundle.ReadOnly",
+		"Bundle.Unlisted",
+		"Image.Digest",
+		"Image.ManifestDigest",
+		"Image.Ref",
+		"Image.Tarball",
+		"Image.Verified",
+		"Image.VerifyReason",
+		"Lock.ImageRepository",
+		"Lock.Images",
+		"Lock.KubernetesVersion",
+		"Lock.VerifiedBy",
+		"Pin.Digest",
+		"Pin.ManifestDigest",
+		"Pin.Ref",
+		"Pin.Verified",
+		"Pin.VerifyReason",
+		"VerifiedBy.Identity",
+		"VerifiedBy.Issuer",
 	}
 	sort.Strings(want)
 
@@ -229,12 +271,19 @@ func TestExportedSurfaceAllowList(t *testing.T) {
 				if d.Recv == nil && d.Name.IsExported() {
 					got[d.Name.Name] = true
 				}
+				// Methods of exported types count too, qualified by receiver.
+				if d.Recv != nil && d.Name.IsExported() && len(d.Recv.List) == 1 {
+					if rt := receiverTypeName(d.Recv.List[0].Type); ast.IsExported(rt) {
+						got[rt+"."+d.Name.Name] = true
+					}
+				}
 			case *ast.GenDecl:
 				for _, spec := range d.Specs {
 					switch s := spec.(type) {
 					case *ast.TypeSpec:
 						if s.Name.IsExported() {
 							got[s.Name.Name] = true
+							collectMembers(s, got)
 						}
 					case *ast.ValueSpec:
 						for _, n := range s.Names {
@@ -254,6 +303,47 @@ func TestExportedSurfaceAllowList(t *testing.T) {
 	sort.Strings(gotList)
 	if !slices.Equal(gotList, want) {
 		t.Errorf("exported surface = %v, want exactly %v; widening it needs a security review (see doc.go)", gotList, want)
+	}
+}
+
+// receiverTypeName returns the base type name of a method receiver.
+func receiverTypeName(e ast.Expr) string {
+	for {
+		switch x := e.(type) {
+		case *ast.StarExpr:
+			e = x.X
+		case *ast.ParenExpr:
+			e = x.X
+		case *ast.IndexExpr:
+			e = x.X
+		case *ast.Ident:
+			return x.Name
+		default:
+			return ""
+		}
+	}
+}
+
+// collectMembers records Type.Member for the exported fields of an exported
+// struct and the exported methods of an exported interface, so a leaked field
+// or interface method (a WalkRoot() on Bundle) is part of the pinned surface.
+func collectMembers(s *ast.TypeSpec, got map[string]bool) {
+	var fields *ast.FieldList
+	switch x := s.Type.(type) {
+	case *ast.StructType:
+		fields = x.Fields
+	case *ast.InterfaceType:
+		fields = x.Methods
+	}
+	if fields == nil {
+		return
+	}
+	for _, fl := range fields.List {
+		for _, n := range fl.Names {
+			if n.IsExported() {
+				got[s.Name.Name+"."+n.Name] = true
+			}
+		}
 	}
 }
 
@@ -410,5 +500,145 @@ func TestWalkNotesAreBounded(t *testing.T) {
 	}
 	if len(w.notes) != maxWalkNotes {
 		t.Fatalf("len(notes) = %d, want cap %d", len(w.notes), maxWalkNotes)
+	}
+}
+
+// productionGoFiles calls fn for every non-test Go file under the module root,
+// skipping hidden directories, vendor, node_modules and bin.
+func productionGoFiles(t *testing.T, fn func(rel string, f *ast.File)) {
+	t.Helper()
+	root, err := filepath.Abs(moduleRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if (strings.HasPrefix(d.Name(), ".") && path != root) || d.Name() == "node_modules" || d.Name() == "vendor" || d.Name() == "bin" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		f, perr := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if perr != nil {
+			return perr
+		}
+		rel, _ := filepath.Rel(root, path)
+		fn(filepath.ToSlash(rel), f)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// lockPathConcatOnly lists the production files outside internal/imagelock
+// that may mention imagelock.LockPath, and ONLY as an operand of string
+// concatenation (diagnostic text). Anything else, such as handing it to an
+// open call, is a second reader.
+var lockPathConcatOnly = map[string]bool{
+	"cmd/provider-kubernetes-image-verifier/main.go": true,
+}
+
+// TestLockPathIsNotUsedOutsideImagelock closes the accidental second-reader
+// path: os.ReadFile(imagelock.LockPath) has no images.lock string literal, so
+// the literal scan cannot see it.
+func TestLockPathIsNotUsedOutsideImagelock(t *testing.T) {
+	productionGoFiles(t, func(rel string, f *ast.File) {
+		if strings.HasPrefix(rel, "internal/imagelock/") || strings.HasPrefix(rel, "test/") {
+			return
+		}
+		local := ""
+		for _, imp := range f.Imports {
+			if strings.Trim(imp.Path.Value, `"`) == modulePath+"/internal/imagelock" {
+				local = "imagelock"
+				if imp.Name != nil {
+					local = imp.Name.Name
+				}
+			}
+		}
+		if local == "" {
+			return
+		}
+		var stack []ast.Node
+		ast.Inspect(f, func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "LockPath" {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == local {
+					concat := false
+					if len(stack) > 0 {
+						if be, ok := stack[len(stack)-1].(*ast.BinaryExpr); ok && be.Op == token.ADD {
+							concat = true
+						}
+					}
+					if !lockPathConcatOnly[rel] || !concat {
+						t.Errorf("%s uses imagelock.LockPath outside a message concatenation; internal/imagelock must be the ONLY reader of images.lock", rel)
+					}
+				}
+			}
+			stack = append(stack, n)
+			return true
+		})
+	})
+}
+
+// TestNewRefusalIsReferencedOnlyFromTests: a refusal synthesized in production
+// code could switch off the verifier's fail-open path (see NewRefusal).
+func TestNewRefusalIsReferencedOnlyFromTests(t *testing.T) {
+	productionGoFiles(t, func(rel string, f *ast.File) {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.FuncDecl:
+				if x.Recv == nil && x.Name.Name == "NewRefusal" && rel == "internal/imagelock/reason.go" {
+					return false // the declaration itself; skip its name, not its body
+				}
+			case *ast.Ident:
+				if x.Name == "NewRefusal" {
+					t.Errorf("%s references NewRefusal in production code; it is for tests only", rel)
+				}
+			}
+			return true
+		})
+	})
+}
+
+func TestNewRefusalRejectsReasonOutsideTheEnum(t *testing.T) {
+	r, d, ok := Refusal(NewRefusal(Reason("whatever"), "d"))
+	if !ok || r != ReasonDirUnsafe || d != "d" {
+		t.Fatalf("got (%q,%q,%v), want the dir-unsafe fallback", r, d, ok)
+	}
+}
+
+// TestKnownReasonsMatchesDeclaredConstants fails if a Reason constant is
+// declared without being added to knownReasons.
+func TestKnownReasonsMatchesDeclaredConstants(t *testing.T) {
+	_, files := parseProductionFiles(t, ".")
+	declared := map[string]bool{}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, s := range gd.Specs {
+				vs := s.(*ast.ValueSpec)
+				if id, ok := vs.Type.(*ast.Ident); ok && id.Name == "Reason" {
+					for _, n := range vs.Names {
+						declared[n.Name] = true
+					}
+				}
+			}
+		}
+	}
+	if len(declared) != len(knownReasons) {
+		t.Errorf("%d Reason constants declared, knownReasons has %d", len(declared), len(knownReasons))
 	}
 }

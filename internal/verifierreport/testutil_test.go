@@ -33,7 +33,7 @@ func criDefaults() map[string]string {
 // appended verbatim to the CRI images table.
 func dumpText(cri map[string]string, binDir string, extraCRI ...string) string {
 	var b strings.Builder
-	b.WriteString("version = 3\n\n")
+	b.WriteString("version = 3\ndisabled_plugins = ['io.containerd.internal.v1.opt']\n\n")
 	b.WriteString("[plugins.'io.containerd.cri.v1.runtime'.cni]\n  bin_dir = ''\n  conf_dir = '/etc/cni/net.d'\n\n")
 	b.WriteString("[plugins.'io.containerd.cri.v1.images']\n")
 	keys := make([]string, 0, len(cri))
@@ -72,8 +72,8 @@ func goodDir() DirFact {
 
 func goodInputs() Inputs {
 	return Inputs{
-		Dump:         ExecOutput{Stdout: goodDump()},
-		Deprecations: ExecOutput{},
+		Dump:         ExecOutput{Failure: FailureNone, Stdout: goodDump()},
+		Deprecations: ExecOutput{Failure: FailureNone},
 		Freshness: Freshness{
 			ConfigMtime: Stamp{100, true},
 			ProcMtime:   Stamp{200, true},

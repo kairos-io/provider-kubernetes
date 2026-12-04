@@ -60,3 +60,32 @@ func TestLookupKeyMalformedDocNeverReturnsValueFromWrongTable(t *testing.T) {
 		t.Fatalf("key under an unparseable header was attributed to the previous table")
 	}
 }
+
+func TestRootArrayContains(t *testing.T) {
+	const id = "io.containerd.image-verifier.v1.bindir"
+	cases := []struct {
+		name, doc string
+		want      bool
+		st        LookupStatus
+	}{
+		{"single quoted listed", "disabled_plugins = ['a', '" + id + "']\n[x]\n", true, LookupFound},
+		{"double quoted listed", "disabled_plugins = [\"" + id + "\"]\n", true, LookupFound},
+		{"multi-line listed", "version = 3\ndisabled_plugins = [\n  'a', # c\n  '" + id + "',\n]\n[x]\n", true, LookupFound},
+		{"not listed", "disabled_plugins = ['a']\n", false, LookupFound},
+		{"empty", "disabled_plugins = []\n", false, LookupFound},
+		{"only in a table", "[t]\ndisabled_plugins = ['" + id + "']\n", false, LookupAbsent},
+		{"in a comment only", "disabled_plugins = [\n  'a', # '" + id + "'\n]\n", false, LookupFound},
+		{"substring is not a member", "disabled_plugins = ['" + id + "x']\n", false, LookupFound},
+		{"absent", "version = 3\n", false, LookupAbsent},
+		{"duplicate", "disabled_plugins = []\ndisabled_plugins = []\n", false, LookupAmbiguous},
+		{"scalar", "disabled_plugins = 'a'\n", false, LookupMalformed},
+		{"unterminated", "disabled_plugins = ['a\n", false, LookupMalformed},
+		{"nested", "disabled_plugins = [['a']]\n", false, LookupMalformed},
+	}
+	for _, c := range cases {
+		got, st := RootArrayContains(c.doc, "disabled_plugins", id)
+		if got != c.want || st != c.st {
+			t.Errorf("%s: got (%v,%v), want (%v,%v)", c.name, got, st, c.want, c.st)
+		}
+	}
+}
