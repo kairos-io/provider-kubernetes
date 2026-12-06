@@ -258,9 +258,52 @@ func configGate(in Inputs) (bool, string) {
 	// >= rather than >: second resolution cannot order a write and a start that
 	// share a second, and doubt must not render ok.
 	if fr.ConfigMtime.Unix >= start {
+		// The verdict is the same either way -- unobserved, never ok -- but the
+		// REASON must not accuse anyone. A node whose clock was wrong at boot
+		// reaches here with nothing edited, and the plain text below would have
+		// the report assert, nine times at warning, that containerd's config was
+		// changed during boot: a false security-relevant alarm.
+		if d, moved := startEstimatesDisagree(fr); moved {
+			return false, fmt.Sprintf("the two independent estimates of containerd's start disagree by about %d "+
+				"seconds (the wall clock moved during this boot, or the /proc entry was instantiated late), so the "+
+				"config mtime cannot be ordered against the daemon's start; this is NOT evidence that the config "+
+				"was edited", d)
+		}
 		return false, "the config changed after containerd started (or in the same second), so the dump does not describe the running daemon"
 	}
 	return true, ""
+}
+
+// startEstimateSlack is how far the two independent estimates of containerd's
+// start may differ on a healthy boot: statStart truncates to whole USER_HZ ticks,
+// and the /proc/<pid> inode can be instantiated a moment after the process starts.
+// Measured on two healthy boots of a real node, the two agreed exactly.
+const startEstimateSlack = 5
+
+// startEstimatesDisagree reports whether the two start estimates differ by more
+// than the slack. It deliberately does NOT decide why, because two different
+// causes produce it and the report must not assert the one it cannot see:
+//
+//   - The wall clock moved. The estimates are stamped against DIFFERENT clocks:
+//     /proc/<pid> mtime is fixed at the clock as it read when the daemon started,
+//     while btime (and so statStart) is recomputed by the kernel against the
+//     CURRENT clock, so an NTP step after the daemon started makes them diverge by
+//     the size of the step. Measured on a node booted with its RTC 35 days behind:
+//     proc mtime read 2026-11-01 00:00:24, statStart read 2026-12-06 13:53:54.
+//   - The /proc/<pid> inode was instantiated late, which is the same case
+//     daemonStart already guards by taking the minimum of the two.
+//
+// Either way the consequence is identical and is all the detail claims: no mtime
+// on the box can be ordered against the daemon's start on this boot.
+func startEstimatesDisagree(fr Freshness) (int64, bool) {
+	if !fr.ProcMtime.OK || !fr.StatStart.OK {
+		return 0, false
+	}
+	d := fr.ProcMtime.Unix - fr.StatStart.Unix
+	if d < 0 {
+		d = -d
+	}
+	return d, d > startEstimateSlack
 }
 
 // daemonStart returns the earliest estimate of the daemon's start time. Both

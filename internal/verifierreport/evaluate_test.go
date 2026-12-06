@@ -357,7 +357,27 @@ func TestFreshnessQualifier(t *testing.T) {
 		{"same second is doubt", func(f *Freshness) { f.ConfigMtime.Unix = 200 }, false, "changed after containerd started"},
 		{"MainPID unavailable", func(f *Freshness) { f.ProcMtime = Stamp{}; f.StatStart = Stamp{} }, false, "unavailable"},
 		{"/proc/pid unreadable", func(f *Freshness) { f.ProcMtime = Stamp{} }, false, "unavailable"},
-		{"stat-derived start can only lower the estimate", func(f *Freshness) { f.ProcMtime.Unix = 500; f.StatStart.Unix = 50 }, false, "changed after containerd started"},
+		// The minimum is still taken (the gate closes), but the two estimates are
+		// 450s apart, so the reason reported is the disagreement, not an edit.
+		{"stat-derived start can only lower the estimate", func(f *Freshness) { f.ProcMtime.Unix = 500; f.StatStart.Unix = 50 }, false, "disagree by about 450 seconds"},
+		// Measured on a real node booted with its RTC 35 days behind: nine
+		// config-file facts went unobserved while nothing had been edited. The
+		// verdict stays unobserved; the detail must not accuse anyone.
+		{"clock moved during boot (real measurement)", func(f *Freshness) {
+			f.ConfigMtime.Unix = 1796385576 // 2026-12-04 11:59:36, the image's config.toml
+			f.ProcMtime.Unix = 1793491224   // 2026-11-01 00:00:24, the stale clock at start
+			f.StatStart.Unix = 1796565234   // 2026-12-06 13:53:54, btime recomputed post-sync
+		}, false, "NOT evidence that the config was edited"},
+		{"disagreement within the slack keeps the plain reason", func(f *Freshness) {
+			f.ConfigMtime.Unix = 205
+			f.ProcMtime.Unix = 205
+			f.StatStart.Unix = 200
+		}, false, "changed after containerd started"},
+		{"disagreement one second over the slack switches the reason", func(f *Freshness) {
+			f.ConfigMtime.Unix = 206
+			f.ProcMtime.Unix = 206
+			f.StatStart.Unix = 200
+		}, false, "disagree by about 6 seconds"},
 		{"stat-derived unavailable falls back to proc mtime", func(f *Freshness) { f.StatStart = Stamp{} }, true, ""},
 		{"--config elsewhere", func(f *Freshness) { f.Cmdline = []string{"/usr/bin/containerd", "--config", "/tmp/evil.toml"} }, false, "different config path"},
 		{"--config= elsewhere", func(f *Freshness) { f.Cmdline = []string{"/usr/bin/containerd", "--config=/tmp/evil.toml"} }, false, "different config path"},

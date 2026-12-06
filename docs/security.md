@@ -590,6 +590,23 @@ report can be in -- a config edited after containerd started, so the file no
 longer describes the running daemon -- is reported `unobserved` at warning, not
 error.
 
+A boot whose clock is wrong produces that same shape with nothing edited, and the
+report says so. Measured on a real node booted with its RTC 35 days behind the
+image's build date: nine of the twelve facts came back `unobserved` while the
+config was untouched. The cause is that the two independent estimates of
+containerd's start are stamped against different clocks -- `/proc/<pid>` mtime is
+fixed at the clock as it read when the daemon started, while the kernel recomputes
+`btime` against the current clock -- so an NTP step after containerd started makes
+them diverge by the size of the step, and no file mtime on the box can then be
+ordered against the daemon's start. The provider takes the *earlier* estimate, so
+the gate closes and doubt is still never reported as `ok`. When the two estimates
+disagree by more than five seconds the detail reports that disagreement instead of
+asserting that the config changed, because both a clock step and a late-instantiated
+`/proc` entry produce it and the report cannot see which. Expect this on any node
+whose clock is behind the image build date at boot -- a dead CMOS battery, a
+restored snapshot, or a board with no battery-backed RTC -- and read it as "this
+boot could not be ordered", not as an edit.
+
 Two of those facts exist because the first implementation did not have them, and
 the gap was measured rather than argued. `max_verifiers = 0` is a one-token edit
 in the verifier plugin's own table (upstream compares `(i+1) > max_verifiers`, so
