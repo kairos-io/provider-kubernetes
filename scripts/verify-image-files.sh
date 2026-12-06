@@ -614,6 +614,34 @@ check_image_owned_units() {
     echo "ok: ${path} has no [Install] section"
   done
 
+  # (11d) the image-import unit must keep systemd's default dependencies. MEASURED
+  # on a real Kairos Hadron boot (2026-12-06): /opt is a persistent bind mount
+  # (/dev/vda5[/.state/opt.bind]) generated from /etc/fstab, and its opt.mount is
+  # RequiredBy= and Before= local-fs.target. The unit sets no RequiresMountsFor, so
+  # the ONLY thing that orders it after that mount is the implicit
+  # After=basic.target that DefaultDependencies=yes brings:
+  #   opt.mount -> local-fs.target -> sysinit.target -> basic.target -> this unit
+  # (measured margins +2.12s and +1.76s on two boots). DefaultDependencies=no would
+  # drop that chain silently, and the legacy_bin_dir fact would then read the
+  # immutable image's empty /opt instead of the persistent one it is there to watch,
+  # reporting "ok absent" about the wrong filesystem. RequiresMountsFor=/opt is NOT
+  # the fix: it would let a failed /opt mount fail this unit, and the self-report
+  # must never be able to fail a boot (see ObserveAndLog).
+  for path in "${unit_paths[@]}"; do
+    case "$path" in
+      */provider-kubernetes-image-import.service) ;;
+      *) continue ;;
+    esac
+    read_lines "$path"
+    for line in "${LINES[@]}"; do
+      case "${line// /}" in
+        DefaultDependencies=no|DefaultDependencies=false|DefaultDependencies=0)
+          fail "${path} sets ${line}; that drops the implicit After=basic.target which is the only thing ordering this unit after the persistent /opt mount, so legacy_bin_dir would silently observe the wrong filesystem" ;;
+      esac
+    done
+    echo "ok: ${path} keeps DefaultDependencies (ordered after the persistent /opt mount)"
+  done
+
   # (12) each unit is linked from the .wants directory by a RELATIVE ../<unit>
   # symlink. systemd takes the dependency from the entry NAME and only compares the
   # target's basename with it (load-dropin.c:62-73,75-98,100 at v260.2), so the
