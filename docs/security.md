@@ -576,8 +576,11 @@ settings come from `containerd config dump`, which re-reads
 `/etc/containerd/config.toml` rather than asking the daemon, so each such fact
 is reported `unobserved` unless the file can be shown to predate containerd's
 start -- doubt is never reported as `ok`. That check compares file and process
-timestamps, so it catches an accident, not tampering: anyone who can edit the
-config can also reset its mtime. An `unexpected` fact logs at error level and
+timestamps, so it catches an accident, not tampering. Note which way the
+evasions run: *backdating* the mtime does not hide an edit, it opens the gate,
+and the dump then renders the edited value `unexpected` at error. What hides an
+edit is leaving the mtime fresh, which buries the values behind `unobserved` for
+one boot, or editing the file, using it, and restoring it. An `unexpected` fact logs at error level and
 `unobserved` at warning; neither changes the unit's exit code, and the report
 cannot fail a boot.
 
@@ -599,13 +602,40 @@ fixed at the clock as it read when the daemon started, while the kernel recomput
 `btime` against the current clock -- so an NTP step after containerd started makes
 them diverge by the size of the step, and no file mtime on the box can then be
 ordered against the daemon's start. The provider takes the *earlier* estimate, so
-the gate closes and doubt is still never reported as `ok`. When the two estimates
-disagree by more than five seconds the detail reports that disagreement instead of
-asserting that the config changed, because both a clock step and a late-instantiated
-`/proc` entry produce it and the report cannot see which. Expect this on any node
-whose clock is behind the image build date at boot -- a dead CMOS battery, a
-restored snapshot, or a board with no battery-backed RTC -- and read it as "this
-boot could not be ordered", not as an edit.
+the gate closes and doubt is still never reported as `ok`.
+
+The same stale clock produces a second shape, depending on a race the provider
+does not control: if the report runs *before* the clock is stepped, both
+estimates come off the same wrong clock and agree, and what gives it away is
+instead the config's mtime being in the future relative to the node's own clock.
+The import unit has no ordering against `time-sync.target`, so either outcome is
+normal.
+
+In every one of these cases the detail reports only the ordering observation that
+held -- the mtime is not earlier than the start, the two estimates differ, or the
+mtime is in the future -- qualified by the same caveat: *a wrong or stepped clock
+and a real edit both produce it*. The report deliberately never says which. That
+is not hedging: anyone who can edit the config can also move the clock, so a
+sentence that ruled an edit out would be a sentence an attacker could summon to
+launder one.
+
+Expect this on any node whose clock is behind the image build date at boot -- a
+dead CMOS battery, a restored snapshot, or a board with no battery-backed RTC.
+Read it as "this boot could not be ordered". It does not rule out an edit, and
+there are three ways to tell the difference:
+
+- `timedatectl` and `journalctl -u systemd-timesyncd` show whether the clock
+  moved, and by how much.
+- Compare `config.toml`'s mtime against another file baked into the same image
+  (`/usr/lib/containerd/image-verifier/bin/provider-kubernetes-image-verifier`,
+  say). Image-baked files share a build
+  mtime; an edit does not.
+- **The next clean boot is the real discriminator for a persistent edit.**
+  Containerd then starts *after* the edit's mtime, the gate opens, the dump
+  re-reads the edited file, and the bad value renders `unexpected` at error. An
+  edit that survives on disk is therefore loud within one boot. An edit that is
+  used and then reverted stays invisible to any mtime-based check -- that limit
+  is inherent and is recorded in the package doc.
 
 Two of those facts exist because the first implementation did not have them, and
 the gap was measured rather than argued. `max_verifiers = 0` is a one-token edit

@@ -56,6 +56,16 @@ type Freshness struct {
 	// /proc/<pid> inode that was instantiated late would otherwise hide a config
 	// edit made after the real start.
 	StatStart Stamp
+	// Now is the wall clock as Collect read it, sampled AFTER ConfigMtime so a
+	// config mtime later than it cannot have been written during this boot by
+	// anything reading this clock. It is an INPUT, not a clock call inside
+	// Evaluate, which stays pure. It exists only to tell "this box's clock is
+	// behind the config's mtime" (a stale RTC, where nothing was edited) apart
+	// from "the config really is newer than the daemon" -- a distinction the two
+	// start estimates cannot make when both are stamped against the same wrong
+	// clock, which is the common case when the report runs before timesyncd
+	// steps. It never changes a verdict.
+	Now Stamp
 	// Cmdline is /proc/<pid>/cmdline split on NUL.
 	Cmdline   []string
 	CmdlineOK bool
@@ -177,12 +187,14 @@ const (
 	deprecationAuths   = "io.containerd.deprecation/cri-registry-auths"
 )
 
-// Evaluate turns observations into a Report. It is pure: no I/O, no clock, no
-// logging. It never draws a conclusion across facts; each Finding depends only
-// on the inputs of its own instrument (config-file facts also share the one
-// freshness gate, which can only DOWNGRADE them to unobserved).
+// Evaluate turns observations into a Report. It is pure: no I/O, no logging and
+// no clock call of its own (the one clock reading it uses arrives as an input,
+// Freshness.Now, sampled by Collect). It never draws a conclusion across facts;
+// each Finding depends only on the inputs of its own instrument (config-file
+// facts also share the one freshness gate, which can only DOWNGRADE them to
+// unobserved).
 func Evaluate(in Inputs) Report {
-	gateOK, gateDetail := configGate(in)
+	gateOK, gateDetail, gateCaveat := configGate(in)
 
 	var fs []Finding
 	for _, f := range configFacts {
@@ -190,14 +202,17 @@ func Evaluate(in Inputs) Report {
 			// bin_dir_entry sits between bin_dir and use_local_image_pull.
 			fs = append(fs, evalBinDirEntry(in.BinDir))
 		}
-		fs = append(fs, evalConfigFact(f, in, gateOK, gateDetail))
+		fs = append(fs, evalConfigFact(f, in, gateOK, gateDetail, gateCaveat))
 	}
-	fs = append(fs, evalPluginNotDisabled(in, gateOK, gateDetail))
+	fs = append(fs, evalPluginNotDisabled(in, gateOK, gateDetail, gateCaveat))
 	fs = append(fs, evalDeprecations(in.Deprecations), evalLegacy(in.LegacyBinDir))
 
 	for i := range fs {
 		if fs[i].Check == CheckUseLocalImagePull {
-			fs[i].Caveat = UseLocalImagePullCaveat
+			// APPEND, never assign: a gate caveat may already be set here, and
+			// overwriting it would drop the one qualifier guaranteed to survive
+			// the value cap on exactly the fact that carries two.
+			fs[i].Caveat = joinCaveats(fs[i].Caveat, UseLocalImagePullCaveat)
 		}
 	}
 
@@ -239,62 +254,105 @@ func failureDetail(what string, f Failure) string {
 }
 
 // configGate decides whether config-file facts may be rendered from the dump at
-// all. It returns ok=false with the detail every config-file fact then carries.
-func configGate(in Inputs) (bool, string) {
+// all. It returns ok=false with the detail and the caveat every config-file fact
+// then carries. The caveat is returned separately because Log appends it AFTER
+// the value cap, which is the only way a fixed qualifier is guaranteed to reach
+// the journal intact (see log.go: the detail is capped at maxValueBytes).
+func configGate(in Inputs) (ok bool, detail, caveat string) {
 	if in.Dump.Failure != FailureNone {
-		return false, failureDetail("containerd config dump", in.Dump.Failure)
+		return false, failureDetail("containerd config dump", in.Dump.Failure), ""
 	}
 	fr := in.Freshness
 	start, startOK := daemonStart(fr)
 	if !fr.ConfigMtime.OK || !startOK {
-		return false, "config mtime or containerd start time is unavailable, so the dump cannot be tied to the running daemon"
+		return false, "config mtime or containerd start time is unavailable, so the dump cannot be tied to the running daemon", ""
 	}
 	if !fr.CmdlineOK {
-		return false, "the containerd command line is unreadable, so a different config path cannot be ruled out"
+		return false, "the containerd command line is unreadable, so a different config path cannot be ruled out", ""
 	}
 	if p, present := configArg(fr.Cmdline); present && filepath.Clean(p) != ConfigPath {
-		return false, "the daemon was started with a different config path, so " + ConfigPath + " does not describe it"
+		return false, "the daemon was started with a different config path, so " + ConfigPath + " does not describe it", ""
 	}
 	// >= rather than >: second resolution cannot order a write and a start that
 	// share a second, and doubt must not render ok.
 	if fr.ConfigMtime.Unix >= start {
-		// The verdict is the same either way -- unobserved, never ok -- but the
-		// REASON must not accuse anyone. A node whose clock was wrong at boot
-		// reaches here with nothing edited, and the plain text below would have
-		// the report assert, nine times at warning, that containerd's config was
-		// changed during boot: a false security-relevant alarm.
-		if d, moved := startEstimatesDisagree(fr); moved {
-			return false, fmt.Sprintf("the two independent estimates of containerd's start disagree by about %d "+
-				"seconds (the wall clock moved during this boot, or the /proc entry was instantiated late), so the "+
-				"config mtime cannot be ordered against the daemon's start; this is NOT evidence that the config "+
-				"was edited", d)
-		}
-		return false, "the config changed after containerd started (or in the same second), so the dump does not describe the running daemon"
+		return false, unorderedDetail(fr), UnorderedCaveat
 	}
-	return true, ""
+	return true, "", ""
 }
 
-// startEstimateSlack is how far the two independent estimates of containerd's
-// start may differ on a healthy boot: statStart truncates to whole USER_HZ ticks,
-// and the /proc/<pid> inode can be instantiated a moment after the process starts.
-// Measured on two healthy boots of a real node, the two agreed exactly.
-const startEstimateSlack = 5
+// UnorderedCaveat qualifies every gate-closed-by-ordering detail. It is the one
+// sentence that must survive the value cap, so Log appends it after the cap.
+//
+// It states the ambiguity SYMMETRICALLY and deliberately does not tell the
+// operator what to rule out. An earlier revision ended the detail with "this is
+// NOT evidence that the config was edited", which is false about the finding --
+// an mtime at or after the daemon's start IS weak evidence of an edit -- and
+// worse, every input that selects such a sentence is root-controllable, so it
+// hands an attacker who edits the config and moves the clock a sentence that
+// exonerates the edit. The rule this encodes: the report may state ambiguity,
+// but must never tell the operator what not to suspect.
+const UnorderedCaveat = "this is an ordering observation, not a finding of tampering: " +
+	"a wrong or stepped clock and a real edit both produce it"
+
+// unorderedDetail reports WHICH observation left the config mtime unorderable
+// against the daemon's start. Every branch states only what was observed; none
+// asserts a cause, because the report cannot see one. Ordered most specific
+// first.
+func unorderedDetail(fr Freshness) string {
+	// A config mtime in the future relative to the clock Collect read cannot
+	// have been written during this boot. This is the stale-RTC case (an
+	// image-baked config mtime days ahead of a node whose clock is behind) and
+	// it is the ONLY branch that catches it when the report runs BEFORE the
+	// clock is stepped: btime is then computed against the same wrong clock, so
+	// both start estimates agree and the disagreement branch below cannot fire.
+	// That ordering is at least as likely as the one measured, because the
+	// import unit has no ordering against time-sync.target.
+	if fr.Now.OK && fr.ConfigMtime.Unix > fr.Now.Unix {
+		return fmt.Sprintf("the config mtime is %ds in the future relative to this boot's clock, "+
+			"so it cannot be ordered against containerd's start", fr.ConfigMtime.Unix-fr.Now.Unix)
+	}
+	if d, disagree := startEstimatesDisagree(fr); disagree {
+		return fmt.Sprintf("the config mtime is not earlier than containerd's start, and the two independent "+
+			"start estimates differ by about %ds, so the two cannot be ordered on this boot", d)
+	}
+	return "the config mtime is not earlier than containerd's start (or shares its second), " +
+		"so the dump does not describe the running daemon"
+}
+
+// startEstimateSlackSeconds is how far the two independent estimates of
+// containerd's start may differ on a healthy boot: statStart truncates to whole
+// USER_HZ ticks, and btime has second granularity. Measured on two healthy boots
+// of a real node, the two agreed exactly.
+//
+// It selects TEXT only; no verdict depends on it, because daemonStart always
+// takes the minimum of the two estimates, so a moved clock can only make the
+// gate close more often, never render ok.
+//
+// The justification is BOOT-SCOPED: these margins hold because this report runs
+// seconds into boot. If this ever runs outside boot (a reconcile, or V8),
+// accumulated slew on a drifting box can exceed it and the branch fires with
+// nothing wrong. Re-derive it there (OQ-20-1).
+const startEstimateSlackSeconds = 5
 
 // startEstimatesDisagree reports whether the two start estimates differ by more
-// than the slack. It deliberately does NOT decide why, because two different
-// causes produce it and the report must not assert the one it cannot see:
+// than the slack. It deliberately does NOT decide why. Possible causes include a
+// wall clock that moved after the daemon started, a /proc/<pid> inode
+// instantiated late (the case daemonStart already guards by taking the minimum),
+// and a deliberate clock step by someone with CAP_SYS_TIME. The report cannot
+// see which, so it reports the divergence and nothing more.
 //
-//   - The wall clock moved. The estimates are stamped against DIFFERENT clocks:
-//     /proc/<pid> mtime is fixed at the clock as it read when the daemon started,
-//     while btime (and so statStart) is recomputed by the kernel against the
-//     CURRENT clock, so an NTP step after the daemon started makes them diverge by
-//     the size of the step. Measured on a node booted with its RTC 35 days behind:
-//     proc mtime read 2026-11-01 00:00:24, statStart read 2026-12-06 13:53:54.
-//   - The /proc/<pid> inode was instantiated late, which is the same case
-//     daemonStart already guards by taking the minimum of the two.
+// The clock case works because the estimates are stamped against DIFFERENT
+// clocks: /proc/<pid> mtime is fixed at the clock as it read when the daemon
+// started, while btime (and so statStart) is recomputed by the kernel against
+// the CURRENT clock, so a step after the daemon started makes them diverge by the
+// size of the step. Measured on a node booted with its RTC 35 days behind: proc
+// mtime read 2026-11-01 00:00:24, statStart read 2026-12-06 13:53:54.
 //
-// Either way the consequence is identical and is all the detail claims: no mtime
-// on the box can be ordered against the daemon's start on this boot.
+// Note the limit this implies: when the report runs BEFORE the clock is stepped,
+// both estimates come off the same wrong clock and agree, so this returns false
+// on exactly the node that is most confused. unorderedDetail's future-mtime
+// branch is what covers that ordering.
 func startEstimatesDisagree(fr Freshness) (int64, bool) {
 	if !fr.ProcMtime.OK || !fr.StatStart.OK {
 		return 0, false
@@ -303,7 +361,7 @@ func startEstimatesDisagree(fr Freshness) (int64, bool) {
 	if d < 0 {
 		d = -d
 	}
-	return d, d > startEstimateSlack
+	return d, d > startEstimateSlackSeconds
 }
 
 // daemonStart returns the earliest estimate of the daemon's start time. Both
@@ -345,10 +403,22 @@ func configArg(argv []string) (path string, present bool) {
 	return path, present
 }
 
-func evalConfigFact(f ConfigFact, in Inputs, gateOK bool, gateDetail string) Finding {
+// joinCaveats concatenates two mandatory qualifiers for one finding. Both must
+// reach the journal, and Log appends the result after the value cap.
+func joinCaveats(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	}
+	return a + "; " + b
+}
+
+func evalConfigFact(f ConfigFact, in Inputs, gateOK bool, gateDetail, gateCaveat string) Finding {
 	out := Finding{Check: f.Check, Source: SourceConfigFile, Want: f.Want, Result: ResultUnobserved}
 	if !gateOK {
-		out.Detail = gateDetail
+		out.Detail, out.Caveat = gateDetail, gateCaveat
 		return out
 	}
 	val, st := LookupKey(in.Dump.Stdout, f.Table, f.Key)
@@ -374,13 +444,13 @@ func evalConfigFact(f ConfigFact, in Inputs, gateOK bool, gateDetail string) Fin
 	return out
 }
 
-func evalPluginNotDisabled(in Inputs, gateOK bool, gateDetail string) Finding {
+func evalPluginNotDisabled(in Inputs, gateOK bool, gateDetail, gateCaveat string) Finding {
 	out := Finding{
 		Check: CheckVerifierPluginNotDisabled, Source: SourceConfigFile,
 		Want: "not-listed", Result: ResultUnobserved,
 	}
 	if !gateOK {
-		out.Detail = gateDetail
+		out.Detail, out.Caveat = gateDetail, gateCaveat
 		return out
 	}
 	listed, st := RootArrayContains(in.Dump.Stdout, DisabledPluginsKey, VerifierPluginID)

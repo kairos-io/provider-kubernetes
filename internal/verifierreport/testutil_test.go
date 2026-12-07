@@ -78,7 +78,10 @@ func goodInputs() Inputs {
 			ConfigMtime: Stamp{100, true},
 			ProcMtime:   Stamp{200, true},
 			StatStart:   Stamp{200, true},
-			Cmdline:     []string{"/usr/bin/containerd"}, CmdlineOK: true,
+			// Later than every other stamp: the healthy case is a clock that is
+			// ahead of the config's mtime, so the future-mtime branch is inert.
+			Now:     Stamp{300, true},
+			Cmdline: []string{"/usr/bin/containerd"}, CmdlineOK: true,
 		},
 		BinDir:       goodDir(),
 		LegacyBinDir: DirFact{State: PathAbsent},

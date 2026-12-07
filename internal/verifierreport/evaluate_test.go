@@ -60,6 +60,56 @@ func entry(f func(*EntryFact)) func(*Inputs) {
 	}
 }
 
+type gateMutation struct {
+	name string
+	// wantCaveat is true for the branches that close the gate on an ORDERING
+	// observation, which are the ones that must carry UnorderedCaveat.
+	wantCaveat bool
+	mutate     func(*Freshness)
+}
+
+// gateFreshnessMutations closes the freshness gate by every route it has, so the
+// gate-closed text is covered by the value-cap guard and the banned-token scan.
+//
+// These are deliberately NOT in evalMutations: closing the gate downgrades EVERY
+// config-file fact at once, which is precisely what the per-fact isolation check
+// in TestEvaluateEveryFactReachesAllThreeResults forbids. That incompatibility is why
+// the cap guard had no freshness coverage, and why a 282-byte detail shipped.
+func gateFreshnessMutations() []gateMutation {
+	return []gateMutation{
+		{"plain ordering", true, func(f *Freshness) {
+			f.ConfigMtime.Unix, f.ProcMtime.Unix, f.StatStart.Unix = 205, 200, 200
+		}},
+		{"same second", true, func(f *Freshness) { f.ConfigMtime.Unix = 200 }},
+		{"estimates disagree", true, func(f *Freshness) {
+			f.ConfigMtime.Unix, f.ProcMtime.Unix, f.StatStart.Unix = 206, 206, 200
+		}},
+		{"estimates disagree by 35 days (measured)", true, func(f *Freshness) {
+			f.ConfigMtime.Unix, f.ProcMtime.Unix, f.StatStart.Unix = 1796385576, 1793491224, 1796565234
+			f.Now.Unix = 1796565240
+		}},
+		{"future mtime (stale RTC, pre-step)", true, func(f *Freshness) {
+			f.ConfigMtime.Unix, f.ProcMtime.Unix, f.StatStart.Unix = 1796385576, 1793491224, 1793491224
+			f.Now.Unix = 1793491230
+		}},
+		// Maximal digit counts in both variable branches: the cap guard must hold
+		// for a delta far larger than any real clock skew, not just a plausible one.
+		{"future mtime by an absurd skew", true, func(f *Freshness) {
+			f.ConfigMtime.Unix, f.ProcMtime.Unix, f.StatStart.Unix = 1<<62, 1, 1
+			f.Now.Unix = 2
+		}},
+		{"estimates disagree by an absurd amount", true, func(f *Freshness) {
+			f.ConfigMtime.Unix, f.ProcMtime.Unix, f.StatStart.Unix = 10, 1<<62, 1
+			f.Now.Unix = 1 << 62
+		}},
+		{"stamps unavailable", false, func(f *Freshness) { f.ProcMtime, f.StatStart = Stamp{}, Stamp{} }},
+		{"cmdline unreadable", false, func(f *Freshness) { f.CmdlineOK = false }},
+		{"different config path", false, func(f *Freshness) {
+			f.Cmdline = []string{"/usr/bin/containerd", "--config", "/tmp/evil.toml"}
+		}},
+	}
+}
+
 func evalMutations() []mutation {
 	ms := []mutation{
 		{"bin_dir other", CheckBinDir, ResultUnexpected, func(in *Inputs) {
@@ -353,31 +403,60 @@ func TestFreshnessQualifier(t *testing.T) {
 			f.ConfigMtime.Unix = 1796217607
 			f.ProcMtime.Unix = 1796217602
 			f.StatStart.Unix = 1796217602
-		}, false, "changed after containerd started"},
-		{"same second is doubt", func(f *Freshness) { f.ConfigMtime.Unix = 200 }, false, "changed after containerd started"},
+			f.Now.Unix = 1796217610 // clock ahead of the mtime: a real edit looks like this
+		}, false, "not earlier than containerd's start"},
+		{"same second is doubt", func(f *Freshness) { f.ConfigMtime.Unix = 200 }, false, "shares its second"},
 		{"MainPID unavailable", func(f *Freshness) { f.ProcMtime = Stamp{}; f.StatStart = Stamp{} }, false, "unavailable"},
 		{"/proc/pid unreadable", func(f *Freshness) { f.ProcMtime = Stamp{} }, false, "unavailable"},
 		// The minimum is still taken (the gate closes), but the two estimates are
 		// 450s apart, so the reason reported is the disagreement, not an edit.
-		{"stat-derived start can only lower the estimate", func(f *Freshness) { f.ProcMtime.Unix = 500; f.StatStart.Unix = 50 }, false, "disagree by about 450 seconds"},
-		// Measured on a real node booted with its RTC 35 days behind: nine
-		// config-file facts went unobserved while nothing had been edited. The
-		// verdict stays unobserved; the detail must not accuse anyone.
-		{"clock moved during boot (real measurement)", func(f *Freshness) {
+		{"stat-derived start can only lower the estimate", func(f *Freshness) { f.ProcMtime.Unix = 500; f.StatStart.Unix = 50 }, false, "differ by about 450s"},
+		// Measured on a real node booted with its RTC 35 days behind, with the
+		// report running AFTER timesyncd stepped: nine config-file facts went
+		// unobserved while nothing had been edited. The verdict stays unobserved;
+		// the detail must not accuse anyone.
+		{"clock stepped before the report (real measurement)", func(f *Freshness) {
 			f.ConfigMtime.Unix = 1796385576 // 2026-12-04 11:59:36, the image's config.toml
 			f.ProcMtime.Unix = 1793491224   // 2026-11-01 00:00:24, the stale clock at start
 			f.StatStart.Unix = 1796565234   // 2026-12-06 13:53:54, btime recomputed post-sync
-		}, false, "NOT evidence that the config was edited"},
+			f.Now.Unix = 1796565240         // the report ran after the step
+		}, false, "differ by about 3074010s"},
+		// THE SIBLING RACE, and the one the disagreement branch cannot catch: the
+		// report runs BEFORE timesyncd steps, so btime comes off the same wrong
+		// clock as the /proc mtime and the two estimates AGREE. Only the config
+		// mtime being in the future relative to this boot's clock reveals it.
+		// Without this branch the report falls through to the plain ordering
+		// observation, which is the false accusation this whole gate exists to
+		// avoid. The import unit has no ordering against time-sync.target, so
+		// this race is at least as likely as the measured one.
+		{"stale RTC, report runs before the clock is stepped", func(f *Freshness) {
+			f.ConfigMtime.Unix = 1796385576 // image-baked, 2026-12-04
+			f.ProcMtime.Unix = 1793491224   // stale clock at start, 2026-11-01
+			f.StatStart.Unix = 1793491224   // SAME wrong clock: the estimates agree
+			f.Now.Unix = 1793491230         // still stale when the report ran
+		}, false, "in the future relative to this boot's clock"},
+		{"a future mtime is reported ahead of a disagreement", func(f *Freshness) {
+			f.ConfigMtime.Unix = 1796385576
+			f.ProcMtime.Unix = 1793491224
+			f.StatStart.Unix = 1700000000 // also disagreeing, but the future mtime is more specific
+			f.Now.Unix = 1793491230
+		}, false, "in the future relative to this boot's clock"},
+		{"no clock reading falls back to the ordering observation", func(f *Freshness) {
+			f.ConfigMtime.Unix = 205
+			f.ProcMtime.Unix = 200
+			f.StatStart.Unix = 200
+			f.Now = Stamp{}
+		}, false, "not earlier than containerd's start"},
 		{"disagreement within the slack keeps the plain reason", func(f *Freshness) {
 			f.ConfigMtime.Unix = 205
 			f.ProcMtime.Unix = 205
 			f.StatStart.Unix = 200
-		}, false, "changed after containerd started"},
+		}, false, "not earlier than containerd's start"},
 		{"disagreement one second over the slack switches the reason", func(f *Freshness) {
 			f.ConfigMtime.Unix = 206
 			f.ProcMtime.Unix = 206
 			f.StatStart.Unix = 200
-		}, false, "disagree by about 6 seconds"},
+		}, false, "differ by about 6s"},
 		{"stat-derived unavailable falls back to proc mtime", func(f *Freshness) { f.StatStart = Stamp{} }, true, ""},
 		{"--config elsewhere", func(f *Freshness) { f.Cmdline = []string{"/usr/bin/containerd", "--config", "/tmp/evil.toml"} }, false, "different config path"},
 		{"--config= elsewhere", func(f *Freshness) { f.Cmdline = []string{"/usr/bin/containerd", "--config=/tmp/evil.toml"} }, false, "different config path"},
@@ -441,11 +520,110 @@ func TestUseLocalImagePullAlwaysCarriesItsCaveat(t *testing.T) {
 	}
 }
 
+// TestGateClosedTextReachesTheJournalIntact is the regression guard for a defect
+// this gate shipped once: the VERDICT was right and the TEXT was wrong. A
+// gate-closed detail measured 282 bytes against the 256-byte value cap, so
+// safeValue cut it at "this is NOT evidence " -- dropping the clause that
+// carried its entire meaning, on nine facts at once, on exactly the boot it had
+// been written for. Nothing failed, because the existing cap guard walks only
+// evalMutations, which cannot contain a freshness mutation.
+//
+// So this asserts through the RENDERED LINE, not Finding.Detail: what the
+// operator reads is the only thing that counts.
+func TestGateClosedTextReachesTheJournalIntact(t *testing.T) {
+	for _, gm := range gateFreshnessMutations() {
+		t.Run(gm.name, func(t *testing.T) {
+			in := goodInputs()
+			gm.mutate(&in.Freshness)
+			rep := Evaluate(in)
+			rec := render(rep)
+
+			for _, cf := range ConfigFacts() {
+				f := find(rep, cf.Check)
+				if f.Result != ResultUnobserved {
+					t.Fatalf("%s = %s, want unobserved (the gate must be closed)", cf.Check, f.Result)
+				}
+				if safeValue(f.Detail) != f.Detail {
+					t.Errorf("%s: detail is %d bytes and the cap is %d, so it reaches the journal cut off: %q",
+						cf.Check, len(f.Detail), maxValueBytes, f.Detail)
+				}
+				if gm.wantCaveat && f.Caveat == "" {
+					t.Errorf("%s: an ordering observation must carry the ambiguity caveat", cf.Check)
+				}
+				if !gm.wantCaveat && strings.Contains(f.Caveat, UnorderedCaveat) {
+					t.Errorf("%s: carries the ordering caveat but did not close on an ordering observation", cf.Check)
+				}
+			}
+
+			// Every detail AND every caveat must appear whole in the line.
+			for _, f := range rep.Findings {
+				if f.Source != SourceConfigFile {
+					continue
+				}
+				line := ""
+				for _, l := range rec.lines {
+					if strings.Contains(l, "check="+string(f.Check)+" ") {
+						line = l
+					}
+				}
+				if line == "" {
+					t.Fatalf("%s: no rendered line", f.Check)
+				}
+				if !strings.Contains(line, f.Detail) {
+					t.Errorf("%s: detail does not survive rendering\n  want: %q\n  line: %s", f.Check, f.Detail, line)
+				}
+				if f.Caveat != "" && !strings.Contains(line, f.Caveat) {
+					t.Errorf("%s: caveat does not survive rendering\n  want: %q\n  line: %s", f.Check, f.Caveat, line)
+				}
+			}
+		})
+	}
+}
+
+// TestGateNeverTellsTheOperatorWhatNotToSuspect pins the rule the security
+// review produced. Every input that selects a gate-closed branch is
+// root-controllable, so a sentence that exonerates an edit is a sentence an
+// attacker can summon by editing the config and moving the clock. The report
+// may state the ambiguity; it must never resolve it for the operator.
+func TestGateNeverTellsTheOperatorWhatNotToSuspect(t *testing.T) {
+	// Phrasings that assert a cause the report cannot see, in either direction:
+	// the exoneration an attacker would want, and the accusation a stale RTC
+	// would trigger falsely.
+	banned := []string{
+		"NOT evidence",
+		"not evidence",
+		"was not edited",
+		"the config changed",
+		"the config was changed",
+		"the config was edited",
+		"the clock moved",
+		"the wall clock moved",
+	}
+	for _, gm := range gateFreshnessMutations() {
+		t.Run(gm.name, func(t *testing.T) {
+			in := goodInputs()
+			gm.mutate(&in.Freshness)
+			for _, l := range render(Evaluate(in)).lines {
+				for _, b := range banned {
+					if strings.Contains(l, b) {
+						t.Errorf("line asserts a cause the report cannot see (%q): %s", b, l)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestNoBannedTokensInAnyRenderedLine(t *testing.T) {
 	var all []Inputs
 	for _, m := range evalMutations() {
 		in := goodInputs()
 		m.mutate(&in)
+		all = append(all, in)
+	}
+	for _, gm := range gateFreshnessMutations() {
+		in := goodInputs()
+		gm.mutate(&in.Freshness)
 		all = append(all, in)
 	}
 	all = append(all, goodInputs(), Inputs{}, Inputs{Dump: ExecOutput{Failure: FailureTimeout}, Deprecations: ExecOutput{Failure: FailureAbsent}})
@@ -595,6 +773,12 @@ func TestEveryFixedDetailSurvivesTheValueCap(t *testing.T) {
 	for _, m := range evalMutations() {
 		in := goodInputs()
 		m.mutate(&in)
+		all = append(all, in)
+	}
+	// The gate branches, which evalMutations structurally cannot cover.
+	for _, gm := range gateFreshnessMutations() {
+		in := goodInputs()
+		gm.mutate(&in.Freshness)
 		all = append(all, in)
 	}
 	all = append(all, goodInputs(), Inputs{})

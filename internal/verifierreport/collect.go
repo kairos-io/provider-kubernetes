@@ -125,6 +125,9 @@ func Collect(ctx context.Context, opts Options) Inputs {
 	// the gate would pass on a config the running daemon predates. Do not swap.
 	in.Dump = runBounded(ctx, opts.Containerd, "config", "dump")
 	in.Freshness = collectFreshness(ctx, opts)
+	// Set here, not inside collectFreshness, so every early return in there
+	// still gets a Now: the clock reading must be the last one taken.
+	in.Freshness.Now = sampleNow()
 	in.Deprecations = runBounded(ctx, opts.Ctr, "deprecations", "list")
 	in.BinDir = lstatDir(opts.BinDir, true)
 	in.LegacyBinDir = lstatDir(opts.LegacyBinDir, false)
@@ -180,6 +183,15 @@ func collectFreshness(ctx context.Context, o Options) Freshness {
 		fr.Cmdline, fr.CmdlineOK = splitCmdline(b), true
 	}
 	return fr
+}
+
+// sampleNow reads the wall clock for Freshness.Now. It is called LAST, after the
+// config mtime, so Now is as late as possible: the only use of it is the test
+// ConfigMtime > Now, and a later Now makes that test harder to satisfy. Sampling
+// earlier would let the gate call an mtime "in the future" when the clock had
+// simply not been read yet. Fails toward not claiming.
+func sampleNow() Stamp {
+	return Stamp{Unix: time.Now().Unix(), OK: true}
 }
 
 // configMtime returns the newer of the path's own and its target's mtime, so a
