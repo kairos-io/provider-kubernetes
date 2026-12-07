@@ -47,7 +47,9 @@ type Options struct {
 	ConfigPath   string
 	BinDir       string
 	LegacyBinDir string
-	ProcDir      string
+	// RefConfigPath is the image's reference copy of the containerd config.
+	RefConfigPath string
+	ProcDir       string
 }
 
 func (o Options) withDefaults() Options {
@@ -70,6 +72,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.BinDir == "" {
 		o.BinDir = imageverifier.BinDir
+	}
+	if o.RefConfigPath == "" {
+		o.RefConfigPath = ReferenceConfigPath
 	}
 	if o.LegacyBinDir == "" {
 		o.LegacyBinDir = LegacyBinDir
@@ -124,6 +129,10 @@ func Collect(ctx context.Context, opts Options) Inputs {
 	// landing between the two reads appear in the dump but not in the mtime, and
 	// the gate would pass on a config the running daemon predates. Do not swap.
 	in.Dump = runBounded(ctx, opts.Containerd, "config", "dump")
+	// The content reads sit here, AFTER the dump and BEFORE collectFreshness,
+	// so the ordering invariant above extends to them: the config mtime is
+	// still sampled at or after every reading a write could have influenced.
+	in.ConfigContent = collectConfigContent(opts.ConfigPath, opts.RefConfigPath)
 	in.Freshness = collectFreshness(ctx, opts)
 	// Set here, not inside collectFreshness, so every early return in there
 	// still gets a Now: the clock reading must be the last one taken.

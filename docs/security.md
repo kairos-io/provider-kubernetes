@@ -637,6 +637,70 @@ there are three ways to tell the difference:
   used and then reverted stays invisible to any mtime-based check -- that limit
   is inherent and is recorded in the package doc.
 
+### The content observation
+
+Beside the twelve facts the report emits one more line, which is not a fact and
+is not counted in the summary:
+
+```
+verifier-report: config=image-baked installed="/etc/containerd/config.toml" reference="/system/provider-kubernetes/containerd/config.toml" installed-sha256=... reference-sha256=... detail="..."
+```
+
+The image ships a second, unmodified copy of the very file it installs at
+`/etc/containerd/config.toml`, and this line reports whether the two are
+byte-identical. It takes four values: `image-baked` (identical), `differs` (both
+regular files, contents not identical), `installed-not-regular` (the installed
+path is not a regular file, so there is nothing to compare -- the only one that
+logs at error) and `unavailable` (the comparison could not be made).
+
+`differs` logs at **info**, and it names no cause. A difference fires on an
+added comment exactly as readily as on a weakened setting, so it carries no
+hazard information the nine value facts do not already carry -- those are where
+a weakening shows up, each tied to a documented bypass. What this line adds is
+*coverage*: the nine facts watch nine enumerated keys, so they say nothing about
+`sandbox_image`, the generated `pinned_images` table, an added `imports`, or
+whatever a future containerd release introduces. This line covers the whole
+file. It is also the only observation in the report that involves no clock, so
+it still renders on a node whose clock is wrong and whose nine config-file facts
+have gone `unobserved`.
+
+To find out what differs, diff the two paths the line names.
+
+Expect `differs` permanently if you customize the installed file -- through a
+cloud-config `write_files` stage that re-applies it on every boot, or by adding
+`/etc/containerd` to your bind mounts. `/etc/containerd` is **not** persistent
+on Kairos by default (it is an ephemeral tmpfs overlay, and `/etc/containerd` is
+not one of the `PERSISTENT_STATE_PATHS`), so both files are restored from the
+same image on every boot and move together across an upgrade or a rollback. A
+one-off edit made by hand does not survive a reboot, and a difference therefore
+means a live, same-boot change or a deliberate, re-applied customization -- not
+accumulated drift.
+
+**A match is not assurance, and the report says so on every run.** It describes
+the file as it is now. It does not show which bytes the running daemon parsed,
+which is why the closing `not-observed=` line carries that as clause (6), and
+why a match never resolves an `unobserved` fact. Three limits are worth knowing
+explicitly:
+
+- Restore the canonical file **without restarting containerd** and this line
+  reads `image-baked` while the daemon still runs the configuration it parsed at
+  start. The freshness gate catches that case; this comparison cannot.
+- A bind mount placed over `/etc/containerd/config.toml` in the daemon's
+  namespace leaves the on-disk file pristine while containerd parsed something
+  else. That is stable rather than a race, and it is the strongest single reason
+  this line may not license anything.
+- It covers one file, not the effective configuration. `containerd config dump`
+  merges the binary's own defaults, and `registry.config_path` points at
+  `/etc/containerd/certs.d`, which this does not cover.
+
+Both the installed file and the reference copy are root-writable, so this raises
+the cost for an actor who can write `/etc/containerd` but not the image -- a
+`hostPath` mount, a config-management agent, a mistake -- and not for root. An
+attacker who can modify the image *build* gets a consistent pair for free, so
+this line inherits the trust of the existing off-box machinery (provenance,
+SBOM, digest-pinned bases) and adds nothing to it. The report never repairs the
+file.
+
 Two of those facts exist because the first implementation did not have them, and
 the gap was measured rather than argued. `max_verifiers = 0` is a one-token edit
 in the verifier plugin's own table (upstream compares `(i+1) > max_verifiers`, so

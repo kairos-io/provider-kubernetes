@@ -5,7 +5,7 @@ import "github.com/kairos-io/provider-kubernetes/internal/imageverifier"
 // Check names one observed fact. The set is closed.
 type Check string
 
-// The eleven observed facts, in report order.
+// The twelve observed facts, in report order.
 const (
 	CheckBinDir                     Check = "bin_dir"
 	CheckBinDirEntry                Check = "bin_dir_entry"
@@ -73,9 +73,64 @@ const (
 // Filesystem locations. LegacyBinDir is containerd's upstream default bin_dir:
 // on Kairos /opt is persistent and writable.
 const (
-	ConfigPath   = "/etc/containerd/config.toml"
-	LegacyBinDir = "/opt/containerd/image-verifier/bin"
+	ConfigPath = "/etc/containerd/config.toml"
+	// ReferenceConfigPath is a second, unmodified copy of the very file the
+	// image installs at ConfigPath, shipped so the report can compare CONTENT
+	// instead of only timestamps, and so an operator who sees a difference can
+	// diff the two paths to find out what it is.
+	//
+	// It lives under /system because that is image content on Kairos: ConfigPath
+	// is on an ephemeral tmpfs overlay (MEASURED: /system/oem/00_rootfs.yaml
+	// sets RW_PATHS="/var /etc /srv" with OVERLAY=tmpfs, and /etc/containerd is
+	// NOT in PERSISTENT_STATE_PATHS), so both files are restored from the same
+	// image on every boot and move together across an upgrade or a rollback.
+	ReferenceConfigPath = "/system/provider-kubernetes/containerd/config.toml"
+	LegacyBinDir        = "/opt/containerd/image-verifier/bin"
 )
+
+// ConfigProvenance is the closed vocabulary of the content observation. It is
+// deliberately NOT a Result: a Result would have to be counted in the summary
+// and would invite the inference that a content match licenses the config-file
+// facts, which it does not (see Report.Config).
+type ConfigProvenance string
+
+const (
+	// ProvenanceImageBaked means both paths are regular files with identical
+	// bytes. It describes the file as it is NOW and nothing else.
+	ProvenanceImageBaked ConfigProvenance = "image-baked"
+	// ProvenanceDiffers means both are regular files whose contents are not
+	// identical. It names no cause: a deliberate local customization and an
+	// edit made during this boot both produce it.
+	ProvenanceDiffers ConfigProvenance = "differs"
+	// ProvenanceInstalledNotRegular means ConfigPath exists but is not a regular
+	// file, so there are no contents to compare. This is a POSITIVE observation
+	// and logs at error, not an instrument limit: if an unhashable file were
+	// merely unavailable, the cheapest way to quiet this line would be to make
+	// the file unhashable -- the one move available to an adversary who can
+	// write /etc but not the image.
+	ProvenanceInstalledNotRegular ConfigProvenance = "installed-not-regular"
+	// ProvenanceUnavailable means the comparison could not be made. It is the
+	// zero value's meaning too, so a Report that was never evaluated cannot
+	// render as a match.
+	ProvenanceUnavailable ConfigProvenance = "unavailable"
+)
+
+// Level returns the severity the content line is emitted at. A difference is
+// INFO by maintainer decision: it is a provenance observation, not a hazard
+// signal, and it fires on a comment exactly as readily as on a weakened
+// setting. The nine config-file facts are where a weakening shows up, each tied
+// to a documented bypass; a chronic error here would teach operators to
+// discount the verifier-report: prefix those nine facts share.
+func (p ConfigProvenance) Level() Level {
+	switch p {
+	case ProvenanceImageBaked, ProvenanceDiffers:
+		return LevelInfo
+	case ProvenanceInstalledNotRegular:
+		return LevelError
+	}
+	// ProvenanceUnavailable and the zero value.
+	return LevelWarn
+}
 
 // ConfigFact is one config-file expectation: the key must appear in exactly
 // the named table, with the wanted value. It is the single list consumed by

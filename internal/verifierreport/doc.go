@@ -61,6 +61,68 @@
 // the untouched process exit code keep it unmistakable for an import failure.
 // unobserved is Warn, ok is Info.
 //
+// THE CONTENT OBSERVATION (ADR-20-A3) is one extra line, and it is NOT a fact.
+// It compares ConfigPath against ReferenceConfigPath -- a second, unmodified
+// copy of the very file the image installs -- and reports one of four closed
+// values: image-baked, differs, installed-not-regular or unavailable. It is
+// deliberately not a Check, is not counted in the summary, and may never gate,
+// open, downgrade or upgrade any other observation. configGate's signature is
+// narrowed to (ExecOutput, Freshness) so the compiler, not a comment, keeps it
+// from seeing the content reading.
+//
+// Why a match licenses nothing. "The bytes match, therefore the dump describes
+// the running daemon" is false, and the counterexample is the same one that
+// makes the freshness gate necessary: restore the canonical file WITHOUT
+// restarting containerd, and the bytes match, the nine config-file facts match
+// the restored file, and the daemon still runs the config it parsed at start.
+// The freshness gate catches that (the restore leaves a fresh mtime, which
+// closes the gate); a content comparison cannot. A bind mount over ConfigPath
+// is worse: the on-disk file stays pristine while containerd parsed something
+// else, and that is stable rather than a race. Hence ScopeNote clause (6),
+// emitted on every run next to the observation itself.
+//
+// What it does add, which is coverage rather than strength: the twelve facts
+// watch nine enumerated keys, so they say nothing about the rest of the file --
+// sandbox_image, the generated pinned_images table, an added imports, or
+// whatever a future containerd release introduces. The content line covers the
+// whole file. It is also the only observation here that involves no clock at
+// all, so it still renders on a node whose clock is wrong, where the nine
+// config-file facts go unobserved.
+//
+// Why the file and not a digest. ConfigPath is rewritten twice during the build
+// (the sandbox_image sed, then the pinned_images splice), so a digest is a
+// function of release x Kubernetes version x bundle variant and cannot be a
+// compile-time constant. A digest recorded before either mutation would make
+// every node report differs forever, silently. Shipping the file removes that
+// ordering hazard, and it gives the operator something to diff -- a single bit
+// of "not identical" is otherwise unactionable.
+//
+// Why differs is INFO. ConfigPath is on an ephemeral tmpfs overlay on Kairos
+// (MEASURED: /system/oem/00_rootfs.yaml sets RW_PATHS="/var /etc /srv" with
+// OVERLAY=tmpfs, and /etc/containerd is NOT in PERSISTENT_STATE_PATHS), so both
+// files are restored from the same image every boot and move together across an
+// upgrade or a rollback. A difference is therefore a live, same-boot
+// modification or a deliberate customization re-applied by cloud-config -- not
+// accumulated drift. It still fires on a comment exactly as readily as on a
+// weakened setting, so it carries no hazard information the nine value facts do
+// not already carry, and a chronic error here would teach operators to discount
+// the prefix those nine share. installed-not-regular is the exception and logs
+// at ERROR, because an unhashable file must not be the cheapest way to quiet
+// this line.
+//
+// The one new hazard it introduces, and why the read is written the way it is:
+// hashRegularFile is the first place this package opens a path an attacker can
+// influence. A FIFO there would block forever -- TotalBudget is a context
+// deadline and does nothing for a blocking syscall -- stalling the import unit
+// to TimeoutStartSec=360. Hence Lstat-first, regular-files-only, O_NOFOLLOW,
+// O_NONBLOCK, an fstat of the descriptor, and a bounded read. The size
+// pre-check is a guard too, not an optimization: it denies the evasion of
+// appending megabytes to blow the read cap and get the quieter unavailable.
+//
+// FORBIDDEN: the report must never repair ConfigPath. A privileged write driven
+// by a content comparison would stomp a deliberate local customization and hand
+// root a way to make the provider itself revert an operator's change.
+//
 // MUST NEVER ESCALATE. ObserveAndLog returns nothing, retries nothing, sleeps
 // on nothing, recovers any panic, and is bounded (5s per exec, 15s in total).
 // It cannot fail a boot. Emission is logs only: no Status field and no Node

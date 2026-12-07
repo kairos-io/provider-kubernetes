@@ -353,8 +353,8 @@ var selfReportChecks = []verifierreport.Check{
 	verifierreport.CheckLegacyBinDir,
 }
 
-// selfReportMandatoryWording is wording every run of the report must carry: the
-// four clauses of the closing not-observed line, and the summary's refusal to
+// selfReportMandatoryWording is wording every run of the report must carry:
+// clauses of the closing not-observed line, and the summary's refusal to
 // render a verdict. It is spelled out here and NOT referenced from the package's
 // own constants on purpose -- comparing the report against the string it is
 // generated from would pass however the text was edited, and the point of these
@@ -365,6 +365,11 @@ var selfReportMandatoryWording = []string{
 	"any fallback condition a future containerd release may add",
 	"ctr images pull --local",
 	"images already in the local store, which are never re-pulled",
+	// ADR-20-A3 clause (6). This is the limit that keeps the content line from
+	// reading as assurance: a byte-identical file says nothing about which bytes
+	// the daemon actually parsed. If it ever stops being emitted, config=image-baked
+	// becomes a line an operator can mistake for "the pin is in force".
+	"whether the daemon parsed the bytes now on disk, which no file comparison can show",
 	"not a verdict on whether the pull-time pin is applied to any pull",
 }
 
@@ -384,6 +389,18 @@ func factNeedle(check verifierreport.Check, result verifierreport.Result) string
 // substring and never compared whole.
 func reportLineFor(out string, check verifierreport.Check) string {
 	needle := "verifier-report: check=" + string(check) + " result="
+	for _, line := range strings.Split(out, "\n") {
+		if i := strings.Index(line, needle); i >= 0 {
+			return strings.TrimSpace(line[i:])
+		}
+	}
+	return ""
+}
+
+// reportLineContaining returns the first report line holding needle, trimmed the
+// same way reportLineFor trims: the journal wraps these lines in msg="...", so
+// they are found by substring and never compared whole.
+func reportLineContaining(out, needle string) string {
 	for _, line := range strings.Split(out, "\n") {
 		if i := strings.Index(line, needle); i >= 0 {
 			return strings.TrimSpace(line[i:])
@@ -456,6 +473,24 @@ func assertSelfReportObservesAHealthyNode(t *testing.T, nc *nodeContainer, lock 
 		t.Fatalf("IR-12 (i): the self-report summary is not %q. If facts= moved, a fact was added or "+
 			"removed without updating selfReportChecks; if dump= or deprecations= says failed, an "+
 			"instrument did not run\n\n%s\n\n%s", wantSummary, selfReportFreshnessDiagnosis(t, nc), trimForLog(out))
+	}
+
+	// ADR-20-A3: on a node nothing has touched, the installed containerd config
+	// must be byte-identical to the reference copy the image ships. This runs
+	// before anything in this suite edits the config, so image-baked is the only
+	// correct reading here.
+	if !strings.Contains(out, "verifier-report: config=image-baked") {
+		t.Fatalf("IR-12 (i): the content observation does not read image-baked on an untouched node. "+
+			"Either the build shipped the reference copy and the installed config unequal -- check the "+
+			"ordering guard after kairos-init in the Dockerfile -- or the reference copy is missing\n%s",
+			trimForLog(out))
+	}
+	// And it must not be shaped like a fact, or a grep for the twelve picks it up.
+	for _, forbidden := range []string{"config=image-baked result=", "check=config"} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("IR-12 (i): the content line is shaped like a fact (%q); it is not one and is not "+
+				"counted in the summary", forbidden)
+		}
 	}
 
 	// The closing not-observed line, with its clauses. It is the one place where
@@ -605,6 +640,23 @@ func assertSelfReportSeesTheRegistryBypass(t *testing.T, nc *nodeContainer, lock
 	// Exactly one unexpected observation, and the summary counts it.
 	if !strings.Contains(out, "unexpected=1 unobserved=") {
 		t.Fatalf("IR-12 (j): the summary does not count exactly one unexpected observation\n%s", trimForLog(out))
+	}
+	// ADR-20-A3 positive control. (j)'s edit to the containerd config is live
+	// right now, so the content observation MUST say differs. This is the one
+	// thing the freshness gate has never had: a detector observed to fire. Under
+	// ADR-16-A4 a detector never seen to fire is not evidence, so without this
+	// the image-baked reading in (i) would be an unexercised default.
+	if !strings.Contains(out, "verifier-report: config=differs") {
+		t.Fatalf("IR-12 (j): the containerd config has been edited and is live, but the content "+
+			"observation does not read differs. An unexercised image-baked is not evidence of "+
+			"anything\n%s", trimForLog(out))
+	}
+	// The difference must not be allowed to read as tampering, and must not
+	// change the tally: it is one info line beside the facts, not a fact.
+	for _, banned := range []string{"was edited", "was tampered", "tampering detected"} {
+		if line := reportLineContaining(out, "verifier-report: config="); strings.Contains(line, banned) {
+			t.Errorf("IR-12 (j): the content line accuses someone (%q): %s", banned, line)
+		}
 	}
 	t.Logf("IR-12 (j): a live registry.mirrors table flips registry_deprecations to unexpected and "+
 		"names it, while %s still reads false in the dump", useLocal.Key)

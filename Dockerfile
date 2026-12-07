@@ -853,6 +853,50 @@ RUN set -eu; \
       echo "pinned_images: $(printf '%s\n' "${refs}" | wc -l) bundled refs pinned, plus sandbox"; \
     fi
 
+# --- Reference copy of the installed containerd config (ADR-20-A3) ----------
+# Ship a SECOND, unmodified copy of the file this image installs at
+# /etc/containerd/config.toml, so the boot self-report can compare CONTENT and
+# not only timestamps, and so an operator who sees a difference can diff the two
+# paths to find out what it is.
+#
+# This MUST come after the LAST mutation of the installed file -- the
+# sandbox_image sed and the pinned_images splice above -- or every node would
+# report a difference, on every boot, with nothing wrong. A copy here plus the
+# digest check below is self-evidently correct at a glance, which a precomputed
+# digest would not be; that was the deciding reason to ship the file rather than
+# its hash. The copy also gives the operator something to diff against, which a
+# bare digest cannot.
+#
+# NOTE there is no `cmp` in this image (nor `diff`): the comparison is done with
+# sha256sum, which is present. Do not "simplify" this to cmp.
+#
+# The directory mode is set EXPLICITLY rather than through COPY --chmod, whose
+# effect on the PARENT directory is builder-dependent -- 0755 on Docker
+# 26.1/BuildKit 0.32 but 0644 on Docker 29.6 with the containerd store, and a
+# 0644 directory is traversable by nothing but root.
+#
+# /system is image content on Kairos, which is the whole point: /etc/containerd
+# is an ephemeral tmpfs overlay (RW_PATHS in /system/oem/00_rootfs.yaml, and
+# /etc/containerd is NOT one of the PERSISTENT_STATE_PATHS), so both files are
+# restored from this image on every boot and move together across an upgrade or
+# a rollback. A record under /etc would share one writable directory with its
+# own subject and be worth nothing.
+RUN set -eu; \
+    cfg=/etc/containerd/config.toml; \
+    ref=/system/provider-kubernetes/containerd/config.toml; \
+    dir="$(dirname "${ref}")"; \
+    mkdir -p "${dir}"; \
+    chown root:root "${dir}"; \
+    chmod 0755 "${dir}"; \
+    cat "${cfg}" > "${ref}"; \
+    chown root:root "${ref}"; \
+    chmod 0644 "${ref}"; \
+    a="$(sha256sum "${cfg}" | cut -d' ' -f1)"; \
+    b="$(sha256sum "${ref}" | cut -d' ' -f1)"; \
+    [ "${a}" = "${b}" ] \
+      || { echo "FATAL: ${ref} (${b}) is not byte-identical to ${cfg} (${a}) right after copying it" >&2; exit 1; }; \
+    echo "reference config copied: ${b}"
+
 # --- Boot-time setup --------------------------------------------------------
 # There is no `systemctl enable` here any more (ADR-19 U2): it writes ABSOLUTE
 # symlinks into the persistent /etc/systemd/system (systemd v260.2
@@ -895,6 +939,22 @@ RUN --mount=type=bind,from=kairos-init,src=/kairos-init,dst=/kairos-init \
     fi; \
     /kairos-init -l debug -s install -m generic -t false --version "${image_version}"; \
     /kairos-init -l debug -s init    -m generic -t false --version "${image_version}"
+
+# Ordering guard for the reference copy above (ADR-20-A3). kairos-init runs last
+# and regenerates a great deal of the system. If it -- or any step added here
+# later -- ever rewrites /etc/containerd/config.toml, the reference copy
+# silently stops matching and EVERY node reports config=differs on EVERY boot,
+# forever, with nothing actually wrong. Fail the BUILD instead, where one person
+# sees it once, rather than in the field where the whole fleet sees a benign
+# alarm and learns to ignore the channel.
+RUN set -eu; \
+    cfg=/etc/containerd/config.toml; \
+    ref=/system/provider-kubernetes/containerd/config.toml; \
+    a="$(sha256sum "${cfg}" | cut -d' ' -f1)"; \
+    b="$(sha256sum "${ref}" | cut -d' ' -f1)"; \
+    [ "${a}" = "${b}" ] \
+      || { echo "FATAL: ${cfg} (${a}) no longer matches its reference copy ${ref} (${b}). A build step AFTER the copy -- kairos-init, or something added since -- rewrote the installed config. Move the reference copy after that step, or every node will report config=differs on every boot." >&2; exit 1; }; \
+    echo "reference config still matches the installed config after kairos-init"
 
 # Provenance labels the Hadron base would otherwise leak into this image: its
 # revision, created, title and url point at kairos-io/hadron, so set our own.

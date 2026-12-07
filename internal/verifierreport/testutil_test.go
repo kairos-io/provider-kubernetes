@@ -70,6 +70,11 @@ func goodDir() DirFact {
 	}
 }
 
+// goodDigest is a plausible sha256 in the form the report prints: 64 lowercase
+// hex characters. Its value is arbitrary; what matters in the tests is whether
+// the two sides match.
+const goodDigest = "3b1f2c8d4e5a6079819243a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f"
+
 func goodInputs() Inputs {
 	return Inputs{
 		Dump:         ExecOutput{Failure: FailureNone, Stdout: goodDump()},
@@ -85,6 +90,13 @@ func goodInputs() Inputs {
 		},
 		BinDir:       goodDir(),
 		LegacyBinDir: DirFact{State: PathAbsent},
+		// The healthy case: both paths are regular files with identical bytes,
+		// which is what a node renders on every boot, since ConfigPath is
+		// restored from the image each time.
+		ConfigContent: ConfigContent{
+			Installed: FileContent{State: PathPresent, Kind: KindRegular, Size: 9216, SHA256: goodDigest, Failure: FailureNone},
+			Reference: FileContent{State: PathPresent, Kind: KindRegular, Size: 9216, SHA256: goodDigest, Failure: FailureNone},
+		},
 	}
 }
 

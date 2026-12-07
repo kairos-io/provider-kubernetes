@@ -121,6 +121,9 @@ type Inputs struct {
 	Freshness    Freshness
 	BinDir       DirFact
 	LegacyBinDir DirFact
+	// ConfigContent is the content comparison of ConfigPath against
+	// ReferenceConfigPath. It feeds ONE line and nothing else: see Report.Config.
+	ConfigContent ConfigContent
 }
 
 // Finding is one observation: exactly the six fields every line carries.
@@ -148,6 +151,33 @@ type Summary struct {
 type Report struct {
 	Findings []Finding
 	Summary  Summary
+	// Config is the content observation about ConfigPath. It is deliberately
+	// NOT a Finding and is NOT counted in Summary.
+	//
+	// It may never gate, open, downgrade or upgrade any other observation, and
+	// it contributes no summary token. A content match says what is on disk
+	// NOW; the nine config-file facts need to know what the running daemon
+	// PARSED, and those are different questions. The counterexample that
+	// settles it: restore the canonical file without restarting containerd and
+	// the bytes match, the nine values match the restored file, and the daemon
+	// is still running the divergent config it loaded at start. The freshness
+	// gate catches that (a fresh mtime closes it); a digest cannot. A bind mount
+	// over ConfigPath is worse still -- the on-disk file stays pristine while
+	// containerd parsed something else entirely, and that is stable rather than
+	// a race. Treating a match as license would be the "manufactures assurance"
+	// design ADR-16-A4 rejected.
+	Config ConfigObservation
+}
+
+// ConfigObservation is the evaluated content reading plus the two digests, so
+// the line can carry what was compared.
+type ConfigObservation struct {
+	Provenance ConfigProvenance
+	Detail     string
+	// InstalledSHA256 and ReferenceSHA256 are lowercase hex, empty when no read
+	// was taken. They are computed here, never read from a file, so there is no
+	// attacker-supplied text on this line.
+	InstalledSHA256, ReferenceSHA256 string
 }
 
 // Level returns the severity a finding is logged at.
@@ -194,7 +224,7 @@ const (
 // facts also share the one freshness gate, which can only DOWNGRADE them to
 // unobserved).
 func Evaluate(in Inputs) Report {
-	gateOK, gateDetail, gateCaveat := configGate(in)
+	gateOK, gateDetail, gateCaveat := configGate(in.Dump, in.Freshness)
 
 	var fs []Finding
 	for _, f := range configFacts {
@@ -216,6 +246,16 @@ func Evaluate(in Inputs) Report {
 		}
 	}
 
+	// The content observation is evaluated here but kept OUT of the tally below:
+	// it is not a fact, it cannot change one, and it adds no summary token.
+	prov, provDetail := provenance(in.ConfigContent)
+	cfg := ConfigObservation{
+		Provenance:      prov,
+		Detail:          provDetail,
+		InstalledSHA256: in.ConfigContent.Installed.SHA256,
+		ReferenceSHA256: in.ConfigContent.Reference.SHA256,
+	}
+
 	sum := Summary{Facts: len(fs), Dump: instrument(in.Dump), Deprecations: instrument(in.Deprecations)}
 	for _, f := range fs {
 		switch f.Result {
@@ -227,7 +267,7 @@ func Evaluate(in Inputs) Report {
 			sum.Unobserved++
 		}
 	}
-	return Report{Findings: fs, Summary: sum}
+	return Report{Findings: fs, Summary: sum, Config: cfg}
 }
 
 func instrument(o ExecOutput) string {
@@ -258,11 +298,15 @@ func failureDetail(what string, f Failure) string {
 // then carries. The caveat is returned separately because Log appends it AFTER
 // the value cap, which is the only way a fixed qualifier is guaranteed to reach
 // the journal intact (see log.go: the detail is capped at maxValueBytes).
-func configGate(in Inputs) (ok bool, detail, caveat string) {
-	if in.Dump.Failure != FailureNone {
-		return false, failureDetail("containerd config dump", in.Dump.Failure), ""
+// The signature is deliberately NARROW -- the dump and the freshness reads, not
+// Inputs -- so the gate structurally cannot see ConfigContent. That is enforced
+// by the compiler rather than by a comment, because "a content match means the
+// dump describes the daemon" is exactly the false inference Report.Config
+// documents, and a future edit must not be able to make it by accident.
+func configGate(dump ExecOutput, fr Freshness) (ok bool, detail, caveat string) {
+	if dump.Failure != FailureNone {
+		return false, failureDetail("containerd config dump", dump.Failure), ""
 	}
-	fr := in.Freshness
 	start, startOK := daemonStart(fr)
 	if !fr.ConfigMtime.OK || !startOK {
 		return false, "config mtime or containerd start time is unavailable, so the dump cannot be tied to the running daemon", ""
@@ -279,6 +323,38 @@ func configGate(in Inputs) (ok bool, detail, caveat string) {
 		return false, unorderedDetail(fr), UnorderedCaveat
 	}
 	return true, "", ""
+}
+
+// provenance maps the collected content reading to one of four closed values
+// and its fixed detail. It is pure, it reads nothing but ConfigContent, and it
+// never returns a value whose text names a cause.
+//
+// Order matters. The not-regular case is tested FIRST, before the availability
+// test that would otherwise swallow it, because it is the one state an
+// adversary who can write /etc can induce, and it must not be allowed to land
+// in the quieter unavailable bucket.
+func provenance(c ConfigContent) (ConfigProvenance, string) {
+	if c.Installed.State == PathPresent && c.Installed.Kind != KindRegular {
+		return ProvenanceInstalledNotRegular, installedNotRegularDetail
+	}
+	if c.Installed.State != PathPresent || c.Reference.State != PathPresent ||
+		c.Reference.Kind != KindRegular {
+		return ProvenanceUnavailable, unavailableDetail
+	}
+	// Unequal sizes settle it without any read having been taken.
+	if c.Installed.Size != c.Reference.Size {
+		return ProvenanceDiffers, differsDetail
+	}
+	// An empty digest is "not read", never "no content", so it can only reach
+	// unavailable -- never a match.
+	if c.Installed.SHA256 == "" || c.Reference.SHA256 == "" ||
+		c.Installed.Failure != FailureNone || c.Reference.Failure != FailureNone {
+		return ProvenanceUnavailable, unavailableDetail
+	}
+	if c.Installed.SHA256 != c.Reference.SHA256 {
+		return ProvenanceDiffers, differsDetail
+	}
+	return ProvenanceImageBaked, imageBakedDetail
 }
 
 // UnorderedCaveat qualifies every gate-closed-by-ordering detail. It is the one

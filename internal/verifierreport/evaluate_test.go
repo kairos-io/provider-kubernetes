@@ -652,8 +652,8 @@ func TestLineShapeLevelsAndOrdering(t *testing.T) {
 	in := goodInputs()
 	rep := Evaluate(in)
 	rec := render(rep)
-	if len(rec.lines) != 14 {
-		t.Fatalf("want 12 facts + scope + summary, got %d lines", len(rec.lines))
+	if len(rec.lines) != 15 {
+		t.Fatalf("want 12 facts + config + scope + summary, got %d lines", len(rec.lines))
 	}
 	for i, l := range rec.lines[:12] {
 		if !strings.HasPrefix(l, "verifier-report: check=") || !strings.Contains(l, " result=ok source=") {
@@ -668,14 +668,38 @@ func TestLineShapeLevelsAndOrdering(t *testing.T) {
 			t.Errorf("ok line at level %d", rec.levels[i])
 		}
 	}
-	scope := rec.lines[12]
+	// The content line sits after the facts and before the scope line. It
+	// carries no result= and no check=, so a grep for the facts cannot pick it
+	// up and it cannot be mistaken for one of the twelve.
+	cfgLine := rec.lines[12]
+	if !strings.HasPrefix(cfgLine, "verifier-report: config=") {
+		t.Fatalf("line 12 is not the content line: %s", cfgLine)
+	}
+	for _, forbidden := range []string{" result=", " check="} {
+		if strings.Contains(cfgLine, forbidden) {
+			t.Errorf("the content line must not be shaped like a fact (%q): %s", forbidden, cfgLine)
+		}
+	}
+	if rec.levels[12] != LevelInfo {
+		t.Errorf("a byte-identical config must log at info, got level %d", rec.levels[12])
+	}
+	for _, want := range []string{"config=image-baked", ConfigPath, ReferenceConfigPath, goodDigest, imageBakedDetail} {
+		if !strings.Contains(cfgLine, want) {
+			t.Errorf("content line missing %q: %s", want, cfgLine)
+		}
+	}
+
+	scope := rec.lines[13]
 	for _, clause := range []string{"individual pull was routed through the verifier", "fallback condition a future containerd release may add",
-		"ctr images pull --local", "ctr content fetch", "ctr images tag", "boot ctr images import", "never re-pulled", "(5) whether containerd has the bindir image-verifier plugin loaded at all"} {
+		"ctr images pull --local", "ctr content fetch", "ctr images tag", "boot ctr images import", "never re-pulled",
+		"(5) whether containerd has the bindir image-verifier plugin loaded at all",
+		// Clause (6) is what keeps the content line from reading as assurance.
+		"(6) whether the daemon parsed the bytes now on disk, which no file comparison can show"} {
 		if !strings.Contains(scope, clause) {
 			t.Errorf("scope line missing %q", clause)
 		}
 	}
-	last := rec.lines[13]
+	last := rec.lines[14]
 	if !strings.HasPrefix(last, "verifier-report: summary facts=12 ok=12 unexpected=0 unobserved=0 dump=ok deprecations=ok note=") {
 		t.Errorf("summary = %s", last)
 	}
@@ -690,6 +714,147 @@ func TestLineShapeLevelsAndOrdering(t *testing.T) {
 	rec = render(Evaluate(in))
 	if rec.levels[0] != LevelWarn || rec.levels[len(rec.levels)-1] != LevelWarn {
 		t.Errorf("unobserved must log at Warn: %v", rec.levels)
+	}
+}
+
+// contentVariants returns one ConfigContent per ConfigProvenance value, so
+// every test that sweeps the content observation covers all four.
+func contentVariants() map[ConfigProvenance]ConfigContent {
+	reg := func(size int64, sum string) FileContent {
+		return FileContent{State: PathPresent, Kind: KindRegular, Size: size, SHA256: sum, Failure: FailureNone}
+	}
+	other := "9f8e7d6c5b4a39281706f5e4d3c2b1a09182736455647382910abcdefabcdef0"
+	return map[ConfigProvenance]ConfigContent{
+		ProvenanceImageBaked: {Installed: reg(10, goodDigest), Reference: reg(10, goodDigest)},
+		ProvenanceDiffers:    {Installed: reg(10, goodDigest), Reference: reg(10, other)},
+		ProvenanceInstalledNotRegular: {
+			Installed: FileContent{State: PathPresent, Kind: KindOther},
+			Reference: reg(10, goodDigest),
+		},
+		ProvenanceUnavailable: {Installed: reg(10, goodDigest), Reference: FileContent{State: PathAbsent}},
+	}
+}
+
+// TestContentObservationNeverChangesAFinding is the F-1 constraint as a test.
+// The narrowed configGate signature already makes the gate structurally unable
+// to see ConfigContent, but the rule is broader than the gate: the content
+// reading may not change ANY finding's result or text, and may not contribute a
+// summary token. "The bytes match, therefore the dump describes the daemon" is
+// a false inference -- restore the canonical file without restarting containerd
+// and the bytes match while the daemon still runs the config it loaded at
+// start.
+func TestContentObservationNeverChangesAFinding(t *testing.T) {
+	base := goodInputs()
+	base.ConfigContent = ConfigContent{}
+	want := Evaluate(base)
+
+	for p, cc := range contentVariants() {
+		t.Run(string(p), func(t *testing.T) {
+			in := goodInputs()
+			in.ConfigContent = cc
+			got := Evaluate(in)
+
+			if got.Config.Provenance != p {
+				t.Fatalf("provenance = %q, want %q (test variant is wrong)", got.Config.Provenance, p)
+			}
+			if got.Summary != want.Summary {
+				t.Errorf("content changed the summary:\n got %+v\nwant %+v", got.Summary, want.Summary)
+			}
+			if len(got.Findings) != len(want.Findings) {
+				t.Fatalf("content changed the number of findings: %d vs %d", len(got.Findings), len(want.Findings))
+			}
+			for i := range got.Findings {
+				if got.Findings[i] != want.Findings[i] {
+					t.Errorf("content changed finding %s:\n got %+v\nwant %+v",
+						got.Findings[i].Check, got.Findings[i], want.Findings[i])
+				}
+			}
+		})
+	}
+}
+
+// TestContentObservationCannotOpenTheGate pins the specific inference that the
+// counterexample forbids: with the gate CLOSED, a byte-identical config must
+// leave all nine config-file facts unobserved.
+func TestContentObservationCannotOpenTheGate(t *testing.T) {
+	in := goodInputs()
+	// Close the gate: config mtime at or after the daemon's start.
+	in.Freshness.ConfigMtime = Stamp{999, true}
+	in.Freshness.Now = Stamp{2000, true}
+	in.ConfigContent = contentVariants()[ProvenanceImageBaked]
+
+	rep := Evaluate(in)
+	if rep.Config.Provenance != ProvenanceImageBaked {
+		t.Fatalf("provenance = %q, want image-baked", rep.Config.Provenance)
+	}
+	for _, cf := range ConfigFacts() {
+		if f := find(rep, cf.Check); f.Result != ResultUnobserved {
+			t.Errorf("%s = %s: a content match must never license a config-file fact", cf.Check, f.Result)
+		}
+	}
+	if rep.Summary.OK != 3 {
+		t.Errorf("summary ok = %d, want 3 (the three non-config-file facts)", rep.Summary.OK)
+	}
+}
+
+// TestContentDetailsSurviveTheValueCapAndRendering is the cap guard for the
+// content line. The four details are fixed constants and must reach the journal
+// whole -- the defect this package already shipped once was a detail cut off
+// mid-clause by that cap.
+func TestContentDetailsSurviveTheValueCapAndRendering(t *testing.T) {
+	for _, d := range []string{imageBakedDetail, differsDetail, installedNotRegularDetail, unavailableDetail} {
+		if safeValue(d) != d {
+			t.Errorf("detail is %d bytes and the cap is %d, so it is cut off: %q", len(d), maxValueBytes, d)
+		}
+	}
+	for p, cc := range contentVariants() {
+		in := goodInputs()
+		in.ConfigContent = cc
+		rep := Evaluate(in)
+		var line string
+		for _, l := range render(rep).lines {
+			if strings.HasPrefix(l, "verifier-report: config=") {
+				line = l
+			}
+		}
+		if line == "" {
+			t.Fatalf("%s: no content line rendered", p)
+		}
+		if !strings.Contains(line, rep.Config.Detail) {
+			t.Errorf("%s: detail does not survive rendering\n  want: %q\n  line: %s", p, rep.Config.Detail, line)
+		}
+	}
+}
+
+// TestContentLineLevels pins the maintainer's decision on severity, including
+// the one that is NOT a judgement call: an unhashable installed file logs at
+// error, because otherwise making the file unhashable would be the cheapest way
+// to quiet this line.
+func TestContentLineLevels(t *testing.T) {
+	for p, want := range map[ConfigProvenance]Level{
+		ProvenanceImageBaked:          LevelInfo,
+		ProvenanceDiffers:             LevelInfo,
+		ProvenanceInstalledNotRegular: LevelError,
+		ProvenanceUnavailable:         LevelWarn,
+		// The zero value must never read as a match.
+		ConfigProvenance(""): LevelWarn,
+	} {
+		if got := p.Level(); got != want {
+			t.Errorf("%q level = %d, want %d", p, got, want)
+		}
+	}
+	if provenanceOrUnavailable("") != ProvenanceUnavailable {
+		t.Error("the zero provenance must render as unavailable, not as an empty field")
+	}
+	// An unevaluated Report must not print an empty provenance.
+	var line string
+	for _, l := range render(Report{}).lines {
+		if strings.HasPrefix(l, "verifier-report: config=") {
+			line = l
+		}
+	}
+	if !strings.Contains(line, "config=unavailable") {
+		t.Errorf("a zero Report rendered %q", line)
 	}
 }
 

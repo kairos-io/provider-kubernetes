@@ -108,6 +108,7 @@ readonly DIRS=(
   /usr/lib/containerd/image-verifier/bin
   /usr/lib/nri
   /usr/lib/nri/plugins
+  /system/provider-kubernetes/containerd
 )
 # Binaries the Dockerfile installs (the containerd build output is containerd,
 # containerd-shim-runc-v2 and ctr).
@@ -130,6 +131,7 @@ readonly BINARIES=(
 # same assertions on a derived image.
 readonly CONFIGS=(
   /etc/containerd/config.toml
+  /system/provider-kubernetes/containerd/config.toml
   /etc/sysctl.d/k8s.conf
   /etc/modules-load.d/k8s.conf
   /usr/lib/systemd/system/containerd.service.d/50-provider-kubernetes-exec-path.conf
@@ -739,6 +741,26 @@ done
 for want in "${CONTAINERD_CONFIG_ABSENT[@]}"; do
   want_absent "$CONTAINERD_CONFIG" "$want"
 done
+
+# (7c) ADR-20-A3: the reference copy of the containerd config must be
+# byte-identical to the installed one, ON THE SHIPPED IMAGE. The provider's boot
+# self-report compares these two paths and emits config=image-baked or
+# config=differs; if the build ever ships them unequal, every node reports
+# differs on every boot with nothing wrong, and the operators learn to ignore
+# the whole verifier-report: channel.
+#
+# This deliberately does NOT use the EXACT_COPIES mechanism: that compares an
+# in-image path against the BUILD-CONTEXT file, and the build context holds the
+# PRE-mutation source. The installed file is rewritten twice after it is copied
+# in (the sandbox_image sed, then the pinned_images splice), so a
+# context-vs-image comparison is wrong by construction here. Both sides of this
+# comparison must come from the image.
+ref_cfg=/system/provider-kubernetes/containerd/config.toml
+installed_sum="$(image_sha256 "$CONTAINERD_CONFIG")" || fail "could not hash ${CONTAINERD_CONFIG} in the image"
+reference_sum="$(image_sha256 "$ref_cfg")" || fail "could not hash ${ref_cfg} in the image"
+[ "$installed_sum" = "$reference_sum" ] || fail \
+  "${ref_cfg} (${reference_sum}) is not byte-identical to ${CONTAINERD_CONFIG} (${installed_sum}); the reference copy was taken before a later build step rewrote the installed config, so every node would report config=differs on every boot"
+echo "ok: ${ref_cfg} is byte-identical to ${CONTAINERD_CONFIG} (${installed_sum})"
 
 # (8)
 for dir in "${EMPTY_EXEC_DIRS[@]}"; do
