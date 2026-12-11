@@ -694,7 +694,8 @@ func TestLineShapeLevelsAndOrdering(t *testing.T) {
 		"ctr images pull --local", "ctr content fetch", "ctr images tag", "boot ctr images import", "never re-pulled",
 		"(5) whether containerd has the bindir image-verifier plugin loaded at all",
 		// Clause (6) is what keeps the content line from reading as assurance.
-		"(6) whether the daemon parsed the bytes now on disk, which no file comparison can show"} {
+		"(6) whether the daemon parsed the bytes now on disk, which no file comparison can show",
+		"(7) whether the reference copy itself is the one this image shipped"} {
 		if !strings.Contains(scope, clause) {
 			t.Errorf("scope line missing %q", clause)
 		}
@@ -717,21 +718,125 @@ func TestLineShapeLevelsAndOrdering(t *testing.T) {
 	}
 }
 
-// contentVariants returns one ConfigContent per ConfigProvenance value, so
-// every test that sweeps the content observation covers all four.
-func contentVariants() map[ConfigProvenance]ConfigContent {
+// contentVariant is one content reading and the provenance it must produce.
+type contentVariant struct {
+	name string
+	want ConfigProvenance
+	cc   ConfigContent
+}
+
+// contentVariants returns every content state an attacker can select, not one
+// per value: the defect R-20-A3-1 survived review because the old map modeled
+// unavailable ONLY as a missing reference, so no sweep ever rendered the text
+// an attacker reaches by deleting or swapping the INSTALLED file. Every value
+// must appear at least once (TestContentVariantsCoverEveryValue).
+func contentVariants() []contentVariant {
 	reg := func(size int64, sum string) FileContent {
 		return FileContent{State: PathPresent, Kind: KindRegular, Size: size, SHA256: sum, Failure: FailureNone}
 	}
 	other := "9f8e7d6c5b4a39281706f5e4d3c2b1a09182736455647382910abcdefabcdef0"
-	return map[ConfigProvenance]ConfigContent{
-		ProvenanceImageBaked: {Installed: reg(10, goodDigest), Reference: reg(10, goodDigest)},
-		ProvenanceDiffers:    {Installed: reg(10, goodDigest), Reference: reg(10, other)},
-		ProvenanceInstalledNotRegular: {
+	return []contentVariant{
+		{"identical", ProvenanceImageBaked, ConfigContent{Installed: reg(10, goodDigest), Reference: reg(10, goodDigest)}},
+		{"same size different bytes", ProvenanceDiffers, ConfigContent{Installed: reg(10, goodDigest), Reference: reg(10, other)}},
+		{"different size", ProvenanceDiffers, ConfigContent{Installed: reg(11, ""), Reference: reg(10, "")}},
+		{"installed is a fifo", ProvenanceInstalledNotRegular, ConfigContent{
 			Installed: FileContent{State: PathPresent, Kind: KindOther},
 			Reference: reg(10, goodDigest),
-		},
-		ProvenanceUnavailable: {Installed: reg(10, goodDigest), Reference: FileContent{State: PathAbsent}},
+		}},
+		{"installed deleted", ProvenanceInstalledUnreadable, ConfigContent{
+			Installed: FileContent{State: PathAbsent},
+			Reference: reg(10, goodDigest),
+		}},
+		{"installed lstat refused", ProvenanceInstalledUnreadable, ConfigContent{
+			Installed: FileContent{State: PathUnobservable},
+			Reference: reg(10, goodDigest),
+		}},
+		{"installed deleted and reference missing", ProvenanceInstalledUnreadable, ConfigContent{
+			Installed: FileContent{State: PathAbsent},
+			Reference: FileContent{State: PathAbsent},
+		}},
+		{"installed swapped after lstat", ProvenanceInstalledUnreadable, ConfigContent{
+			Installed: FileContent{State: PathPresent, Kind: KindRegular, Size: 10, Failure: FailureOther},
+			Reference: reg(10, goodDigest),
+		}},
+		{"installed over the read cap", ProvenanceInstalledUnreadable, ConfigContent{
+			Installed: FileContent{State: PathPresent, Kind: KindRegular, Size: 10, Failure: FailureOutputCap},
+			Reference: FileContent{State: PathPresent, Kind: KindRegular, Size: 10, Failure: FailureOutputCap},
+		}},
+		{"reference missing", ProvenanceUnavailable, ConfigContent{Installed: reg(10, goodDigest), Reference: FileContent{State: PathAbsent}}},
+		{"reference is a fifo", ProvenanceUnavailable, ConfigContent{
+			Installed: reg(10, goodDigest),
+			Reference: FileContent{State: PathPresent, Kind: KindOther},
+		}},
+		{"reference swapped after lstat", ProvenanceUnavailable, ConfigContent{
+			Installed: reg(10, goodDigest),
+			Reference: FileContent{State: PathPresent, Kind: KindRegular, Size: 10, Failure: FailureOther},
+		}},
+	}
+}
+
+// contentVariantFor returns the first variant producing p.
+func contentVariantFor(t *testing.T, p ConfigProvenance) ConfigContent {
+	t.Helper()
+	for _, v := range contentVariants() {
+		if v.want == p {
+			return v.cc
+		}
+	}
+	t.Fatalf("no content variant produces %q", p)
+	return ConfigContent{}
+}
+
+// allProvenances is the closed vocabulary, spelled out so that adding a value
+// without a variant, a level, and a detail fails a test rather than a review.
+var allProvenances = []ConfigProvenance{
+	ProvenanceImageBaked, ProvenanceDiffers, ProvenanceInstalledNotRegular,
+	ProvenanceInstalledUnreadable, ProvenanceUnavailable,
+}
+
+func TestContentVariantsCoverEveryValue(t *testing.T) {
+	seen := map[ConfigProvenance]bool{}
+	for _, v := range contentVariants() {
+		if got, _ := provenance(v.cc); got != v.want {
+			t.Errorf("%s: provenance = %q, want %q", v.name, got, v.want)
+		}
+		seen[v.want] = true
+	}
+	for _, p := range allProvenances {
+		if !seen[p] {
+			t.Errorf("no content variant produces %q", p)
+		}
+	}
+}
+
+// TestContentLineNeverExoneratesTheInstalledFile is R-20-A3-1 as a test. Every
+// installed-side state must log at ERROR, and no line it can select may tell
+// the operator the installed file is not implicated. The banned phrasings are
+// the ones the shipped defect used.
+func TestContentLineNeverExoneratesTheInstalledFile(t *testing.T) {
+	banned := []string{
+		"not an observation about the installed file",
+		"limit of this instrument",
+		"not evidence",
+		"NOT evidence",
+	}
+	for _, v := range contentVariants() {
+		in := goodInputs()
+		in.ConfigContent = v.cc
+		rep := Evaluate(in)
+		if v.cc.Installed.State != PathPresent || v.cc.Installed.Kind != KindRegular ||
+			v.cc.Installed.Failure != FailureNone {
+			if rep.Config.Provenance.Level() != LevelError {
+				t.Errorf("%s: an installed-side failure logs at %d, want error", v.name, rep.Config.Provenance.Level())
+			}
+		}
+		for _, l := range render(rep).lines {
+			for _, b := range banned {
+				if strings.Contains(l, b) {
+					t.Errorf("%s: line exonerates (%q): %s", v.name, b, l)
+				}
+			}
+		}
 	}
 }
 
@@ -748,14 +853,14 @@ func TestContentObservationNeverChangesAFinding(t *testing.T) {
 	base.ConfigContent = ConfigContent{}
 	want := Evaluate(base)
 
-	for p, cc := range contentVariants() {
-		t.Run(string(p), func(t *testing.T) {
+	for _, v := range contentVariants() {
+		t.Run(v.name, func(t *testing.T) {
 			in := goodInputs()
-			in.ConfigContent = cc
+			in.ConfigContent = v.cc
 			got := Evaluate(in)
 
-			if got.Config.Provenance != p {
-				t.Fatalf("provenance = %q, want %q (test variant is wrong)", got.Config.Provenance, p)
+			if got.Config.Provenance != v.want {
+				t.Fatalf("provenance = %q, want %q (test variant is wrong)", got.Config.Provenance, v.want)
 			}
 			if got.Summary != want.Summary {
 				t.Errorf("content changed the summary:\n got %+v\nwant %+v", got.Summary, want.Summary)
@@ -781,7 +886,7 @@ func TestContentObservationCannotOpenTheGate(t *testing.T) {
 	// Close the gate: config mtime at or after the daemon's start.
 	in.Freshness.ConfigMtime = Stamp{999, true}
 	in.Freshness.Now = Stamp{2000, true}
-	in.ConfigContent = contentVariants()[ProvenanceImageBaked]
+	in.ConfigContent = contentVariantFor(t, ProvenanceImageBaked)
 
 	rep := Evaluate(in)
 	if rep.Config.Provenance != ProvenanceImageBaked {
@@ -802,14 +907,16 @@ func TestContentObservationCannotOpenTheGate(t *testing.T) {
 // whole -- the defect this package already shipped once was a detail cut off
 // mid-clause by that cap.
 func TestContentDetailsSurviveTheValueCapAndRendering(t *testing.T) {
-	for _, d := range []string{imageBakedDetail, differsDetail, installedNotRegularDetail, unavailableDetail} {
+	for _, d := range []string{imageBakedDetail, differsDetail, installedNotRegularDetail,
+		installedUnreadableDetail, unavailableDetail} {
 		if safeValue(d) != d {
 			t.Errorf("detail is %d bytes and the cap is %d, so it is cut off: %q", len(d), maxValueBytes, d)
 		}
 	}
-	for p, cc := range contentVariants() {
+	for _, v := range contentVariants() {
+		p := v.name
 		in := goodInputs()
-		in.ConfigContent = cc
+		in.ConfigContent = v.cc
 		rep := Evaluate(in)
 		var line string
 		for _, l := range render(rep).lines {
@@ -835,6 +942,7 @@ func TestContentLineLevels(t *testing.T) {
 		ProvenanceImageBaked:          LevelInfo,
 		ProvenanceDiffers:             LevelInfo,
 		ProvenanceInstalledNotRegular: LevelError,
+		ProvenanceInstalledUnreadable: LevelError,
 		ProvenanceUnavailable:         LevelWarn,
 		// The zero value must never read as a match.
 		ConfigProvenance(""): LevelWarn,

@@ -63,8 +63,9 @@
 //
 // THE CONTENT OBSERVATION (ADR-20-A3) is one extra line, and it is NOT a fact.
 // It compares ConfigPath against ReferenceConfigPath -- a second, unmodified
-// copy of the very file the image installs -- and reports one of four closed
-// values: image-baked, differs, installed-not-regular or unavailable. It is
+// copy of the very file the image installs -- and reports one of five closed
+// values: image-baked, differs, installed-not-regular, installed-unreadable or
+// unavailable. It is
 // deliberately not a Check, is not counted in the summary, and may never gate,
 // open, downgrade or upgrade any other observation. configGate's signature is
 // narrowed to (ExecOutput, Freshness) so the compiler, not a comment, keeps it
@@ -80,6 +81,13 @@
 // is worse: the on-disk file stays pristine while containerd parsed something
 // else, and that is stable rather than a race. Hence ScopeNote clause (6),
 // emitted on every run next to the observation itself.
+//
+// Nor does a match say the reference copy is the image's. The code compares two
+// paths; it observes nothing about where the reference copy came from -- no
+// recorded digest, no read-only-mount check. Anyone who can write or bind-mount
+// both paths gets image-baked for free, which is why the detail names "the
+// reference copy at the path above" and never "the copy this image ships", and
+// why ScopeNote carries clause (7).
 //
 // What it does add, which is coverage rather than strength: the twelve facts
 // watch nine enumerated keys, so they say nothing about the rest of the file --
@@ -106,9 +114,15 @@
 // accumulated drift. It still fires on a comment exactly as readily as on a
 // weakened setting, so it carries no hazard information the nine value facts do
 // not already carry, and a chronic error here would teach operators to discount
-// the prefix those nine share. installed-not-regular is the exception and logs
-// at ERROR, because an unhashable file must not be the cheapest way to quiet
-// this line.
+// the prefix those nine share. installed-not-regular and installed-unreadable
+// are the exceptions and log at ERROR, because an unhashable or missing file
+// must not be the cheapest way to quiet this line. Deleting the installed file
+// is the cheapest move of all -- it also closes the freshness gate, leaving
+// this line as the only thing describing the config -- so every installed-side
+// failure is classified before any reference-side one, and unavailable (warn)
+// means only that the REFERENCE could not be read. Its text says nothing about
+// the installed file either way; it must never say the installed file is not
+// implicated (ADR-20-A2, security review R-20-A3-1).
 //
 // The one new hazard it introduces, and why the read is written the way it is:
 // hashRegularFile is the first place this package opens a path an attacker can

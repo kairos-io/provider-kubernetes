@@ -370,6 +370,10 @@ var selfReportMandatoryWording = []string{
 	// the daemon actually parsed. If it ever stops being emitted, config=image-baked
 	// becomes a line an operator can mistake for "the pin is in force".
 	"whether the daemon parsed the bytes now on disk, which no file comparison can show",
+	// Clause (7), from the security review of the implementation (R-20-A3-2):
+	// the comparison is between two PATHS, and nothing observes that the
+	// reference copy is the image's. Without this clause image-baked overclaims.
+	"whether the reference copy itself is the one this image shipped",
 	"not a verdict on whether the pull-time pin is applied to any pull",
 }
 

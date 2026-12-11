@@ -191,12 +191,13 @@ func TestConfigContentAbsentPaths(t *testing.T) {
 		t.Errorf("provenance = %q, want %q", p, ProvenanceUnavailable)
 	}
 
-	// A missing INSTALLED file is also unavailable, not differs: there is no
-	// content to compare, and claiming a difference would be an observation the
-	// report did not make.
+	// A missing INSTALLED file is installed-unreadable at ERROR -- neither
+	// differs (no content was compared) nor unavailable, whose text says nothing
+	// about the installed side. Deleting the file is the cheapest way to close
+	// the whole config channel, so it must not be the quietest (R-20-A3-1).
 	got = collectConfigContent(missing, real)
-	if p, _ := provenance(got); p != ProvenanceUnavailable {
-		t.Errorf("provenance = %q, want %q", p, ProvenanceUnavailable)
+	if p, _ := provenance(got); p != ProvenanceInstalledUnreadable {
+		t.Errorf("provenance = %q, want %q", p, ProvenanceInstalledUnreadable)
 	}
 }
 

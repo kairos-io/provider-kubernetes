@@ -37,25 +37,31 @@ const (
 		// Clause (6) is what structurally stops the content line being read as
 		// an ok-maker. It sits in the scope note, which is always emitted, so
 		// the limit travels next to the observation on every single run.
-		"(6) whether the daemon parsed the bytes now on disk, which no file comparison can show"
+		"(6) whether the daemon parsed the bytes now on disk, which no file comparison can show; " +
+		// Clause (7) bounds image-baked from the other side: the comparison is
+		// between two paths, and nothing here observes that the reference copy
+		// is the one the image shipped. Anyone who can write both gets a match.
+		"(7) whether the reference copy itself is the one this image shipped"
 )
 
-// The four fixed details of the content observation, one per ConfigProvenance.
+// The five fixed details of the content observation, one per ConfigProvenance.
 // They are constants, not composed text: the number of distinct sentences a
 // root-controllable input can select IS the attack surface of this channel, and
 // both of this gate's prior text defects came from a branchy detail that named
 // causes. None of these names a cause, and none tells the operator what not to
 // suspect.
 const (
-	imageBakedDetail = "the installed file is byte-identical to the reference copy this image ships; " +
-		"this describes the file as it is now and does not show which bytes the running daemon parsed"
-	differsDetail = "the installed file is not byte-identical to the reference copy this image ships; " +
+	imageBakedDetail = "the installed file is byte-identical to the reference copy at the path above, as " +
+		"both were read during this run; this does not show which bytes the running daemon parsed"
+	differsDetail = "the installed file is not byte-identical to the reference copy at the path above; " +
 		"a deliberate local customization and an edit made during this boot both produce this; " +
 		"diff the two paths above to see what differs"
 	installedNotRegularDetail = "the installed config path is not a regular file, so it has no contents to " +
 		"compare; containerd may still have parsed something through that path"
-	unavailableDetail = "the two files could not be compared; this is a limit of this instrument and is " +
-		"not an observation about the installed file"
+	installedUnreadableDetail = "the installed config path could not be read as a regular file during this " +
+		"run, so no comparison was made and nothing is known about its contents"
+	unavailableDetail = "the reference copy at the path above could not be read, so no comparison was made; " +
+		"this line says nothing about the installed file's contents either way"
 )
 
 // safeValue prepares a value for a line. Values here are operator-controlled

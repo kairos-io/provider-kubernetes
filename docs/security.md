@@ -648,10 +648,23 @@ verifier-report: config=image-baked installed="/etc/containerd/config.toml" refe
 
 The image ships a second, unmodified copy of the very file it installs at
 `/etc/containerd/config.toml`, and this line reports whether the two are
-byte-identical. It takes four values: `image-baked` (identical), `differs` (both
-regular files, contents not identical), `installed-not-regular` (the installed
-path is not a regular file, so there is nothing to compare -- the only one that
-logs at error) and `unavailable` (the comparison could not be made).
+byte-identical. It takes five values:
+
+| Value | Meaning | Level |
+|-------|---------|-------|
+| `image-baked` | both read as regular files, bytes identical | info |
+| `differs` | both regular files, contents not identical | info |
+| `installed-not-regular` | the installed path is not a regular file (a FIFO, a symlink, a directory) | error |
+| `installed-unreadable` | the installed path could not be read as a regular file: absent, refused, or swapped mid-read | error |
+| `unavailable` | the reference copy could not be read, so no comparison was made | warn |
+
+Both installed-side values log at **error** on purpose. Deleting or replacing
+`/etc/containerd/config.toml` is the cheapest thing an actor who wants this line
+quiet can do -- deleting it also closes the freshness gate, so the nine
+config-file facts go `unobserved` and this line is the only one left describing
+the config. Neither move may therefore land on a quieter value. `unavailable` is
+reachable only once the installed file *has* been read, and its text says
+nothing about the installed file either way.
 
 `differs` logs at **info**, and it names no cause. A difference fires on an
 added comment exactly as readily as on a weakened setting, so it carries no
@@ -677,10 +690,13 @@ means a live, same-boot change or a deliberate, re-applied customization -- not
 accumulated drift.
 
 **A match is not assurance, and the report says so on every run.** It describes
-the file as it is now. It does not show which bytes the running daemon parsed,
+the two files as they were read during this run (they are hashed one after the
+other, not atomically). It does not show which bytes the running daemon parsed,
 which is why the closing `not-observed=` line carries that as clause (6), and
-why a match never resolves an `unobserved` fact. Three limits are worth knowing
-explicitly:
+why a match never resolves an `unobserved` fact. Nor does it show that the
+reference copy is the one the image shipped -- the code compares two paths and
+observes nothing about the reference copy's provenance -- which is clause (7).
+Three further limits are worth knowing explicitly:
 
 - Restore the canonical file **without restarting containerd** and this line
   reads `image-baked` while the daemon still runs the configuration it parsed at

@@ -95,8 +95,11 @@ const (
 type ConfigProvenance string
 
 const (
-	// ProvenanceImageBaked means both paths are regular files with identical
-	// bytes. It describes the file as it is NOW and nothing else.
+	// ProvenanceImageBaked means both paths were read as regular files with
+	// identical bytes during this run. It describes those two reads and nothing
+	// else: not which bytes the daemon parsed (ScopeNote clause 6), and not
+	// whether the reference copy is the one the image shipped (clause 7) -- the
+	// code observes path identity, never the reference copy's provenance.
 	ProvenanceImageBaked ConfigProvenance = "image-baked"
 	// ProvenanceDiffers means both are regular files whose contents are not
 	// identical. It names no cause: a deliberate local customization and an
@@ -109,8 +112,20 @@ const (
 	// the file unhashable -- the one move available to an adversary who can
 	// write /etc but not the image.
 	ProvenanceInstalledNotRegular ConfigProvenance = "installed-not-regular"
-	// ProvenanceUnavailable means the comparison could not be made. It is the
-	// zero value's meaning too, so a Report that was never evaluated cannot
+	// ProvenanceInstalledUnreadable means ConfigPath could not be read as a
+	// regular file for a reason other than being a non-regular file: it is
+	// absent, its Lstat failed, or it was swapped between the Lstat and the open
+	// (the post-open fstat then refuses it). It logs at ERROR for the same reason
+	// installed-not-regular does, and more so: deleting the file is cheaper than
+	// replacing it with a FIFO, and it also closes the freshness gate, so this
+	// line is the only thing left describing the config. If it were the quieter
+	// unavailable, deletion would be the cheapest way to silence the whole
+	// config channel (security review R-20-A3-1).
+	ProvenanceInstalledUnreadable ConfigProvenance = "installed-unreadable"
+	// ProvenanceUnavailable means the REFERENCE side could not be read, so no
+	// comparison was made. It is reachable only once the installed file has been
+	// read as a regular file, so it never describes the installed side. It is
+	// the zero value's meaning too, so a Report that was never evaluated cannot
 	// render as a match.
 	ProvenanceUnavailable ConfigProvenance = "unavailable"
 )
@@ -125,7 +140,7 @@ func (p ConfigProvenance) Level() Level {
 	switch p {
 	case ProvenanceImageBaked, ProvenanceDiffers:
 		return LevelInfo
-	case ProvenanceInstalledNotRegular:
+	case ProvenanceInstalledNotRegular, ProvenanceInstalledUnreadable:
 		return LevelError
 	}
 	// ProvenanceUnavailable and the zero value.

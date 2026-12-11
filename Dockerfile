@@ -870,6 +870,15 @@ RUN set -eu; \
 # NOTE there is no `cmp` in this image (nor `diff`): the comparison is done with
 # sha256sum, which is present. Do not "simplify" this to cmp.
 #
+# Both hashes here and in the ordering guard below are taken WITHOUT a pipe.
+# This Dockerfile has no SHELL directive, so RUN is /bin/sh with no pipefail,
+# and `$(sha256sum f | cut ...)` takes cut's exit status: a missing file yields
+# an empty string and status 0. Two missing files then compare equal and the
+# guard passes having checked nothing (security review R-20-A3-3). A bare
+# assignment from a command substitution carries that command's status, which
+# set -e does see; the -n test is a second, independent net. Do not
+# reintroduce the pipe.
+#
 # The directory mode is set EXPLICITLY rather than through COPY --chmod, whose
 # effect on the PARENT directory is builder-dependent -- 0755 on Docker
 # 26.1/BuildKit 0.32 but 0644 on Docker 29.6 with the containerd store, and a
@@ -891,8 +900,10 @@ RUN set -eu; \
     cat "${cfg}" > "${ref}"; \
     chown root:root "${ref}"; \
     chmod 0644 "${ref}"; \
-    a="$(sha256sum "${cfg}" | cut -d' ' -f1)"; \
-    b="$(sha256sum "${ref}" | cut -d' ' -f1)"; \
+    a="$(sha256sum "${cfg}")"; a="${a%% *}"; \
+    b="$(sha256sum "${ref}")"; b="${b%% *}"; \
+    [ -n "${a}" ] && [ -n "${b}" ] \
+      || { echo "FATAL: could not hash ${cfg} or ${ref}" >&2; exit 1; }; \
     [ "${a}" = "${b}" ] \
       || { echo "FATAL: ${ref} (${b}) is not byte-identical to ${cfg} (${a}) right after copying it" >&2; exit 1; }; \
     echo "reference config copied: ${b}"
@@ -950,8 +961,10 @@ RUN --mount=type=bind,from=kairos-init,src=/kairos-init,dst=/kairos-init \
 RUN set -eu; \
     cfg=/etc/containerd/config.toml; \
     ref=/system/provider-kubernetes/containerd/config.toml; \
-    a="$(sha256sum "${cfg}" | cut -d' ' -f1)"; \
-    b="$(sha256sum "${ref}" | cut -d' ' -f1)"; \
+    a="$(sha256sum "${cfg}")"; a="${a%% *}"; \
+    b="$(sha256sum "${ref}")"; b="${b%% *}"; \
+    [ -n "${a}" ] && [ -n "${b}" ] \
+      || { echo "FATAL: could not hash ${cfg} or ${ref}" >&2; exit 1; }; \
     [ "${a}" = "${b}" ] \
       || { echo "FATAL: ${cfg} (${a}) no longer matches its reference copy ${ref} (${b}). A build step AFTER the copy -- kairos-init, or something added since -- rewrote the installed config. Move the reference copy after that step, or every node will report config=differs on every boot." >&2; exit 1; }; \
     echo "reference config still matches the installed config after kairos-init"

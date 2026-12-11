@@ -325,7 +325,7 @@ func configGate(dump ExecOutput, fr Freshness) (ok bool, detail, caveat string) 
 	return true, "", ""
 }
 
-// provenance maps the collected content reading to one of four closed values
+// provenance maps the collected content reading to one of five closed values
 // and its fixed detail. It is pure, it reads nothing but ConfigContent, and it
 // never returns a value whose text names a cause.
 //
@@ -333,22 +333,32 @@ func configGate(dump ExecOutput, fr Freshness) (ok bool, detail, caveat string) 
 // test that would otherwise swallow it, because it is the one state an
 // adversary who can write /etc can induce, and it must not be allowed to land
 // in the quieter unavailable bucket.
+//
+// Every installed-side failure is tested before any reference-side one, so
+// unavailable (warn) is reachable only when the installed file WAS read as a
+// regular file. The installed side can therefore never land in the bucket whose
+// text says nothing about it -- including when it is swapped between the Lstat
+// and the open, which surfaces as a hash failure and is caught below.
 func provenance(c ConfigContent) (ConfigProvenance, string) {
 	if c.Installed.State == PathPresent && c.Installed.Kind != KindRegular {
 		return ProvenanceInstalledNotRegular, installedNotRegularDetail
 	}
-	if c.Installed.State != PathPresent || c.Reference.State != PathPresent ||
-		c.Reference.Kind != KindRegular {
+	if c.Installed.State != PathPresent {
+		return ProvenanceInstalledUnreadable, installedUnreadableDetail
+	}
+	if c.Reference.State != PathPresent || c.Reference.Kind != KindRegular {
 		return ProvenanceUnavailable, unavailableDetail
 	}
 	// Unequal sizes settle it without any read having been taken.
 	if c.Installed.Size != c.Reference.Size {
 		return ProvenanceDiffers, differsDetail
 	}
-	// An empty digest is "not read", never "no content", so it can only reach
-	// unavailable -- never a match.
-	if c.Installed.SHA256 == "" || c.Reference.SHA256 == "" ||
-		c.Installed.Failure != FailureNone || c.Reference.Failure != FailureNone {
+	// An empty digest is "not read", never "no content", so it can never reach a
+	// match. Installed side first, for the reason in the function comment.
+	if c.Installed.SHA256 == "" || c.Installed.Failure != FailureNone {
+		return ProvenanceInstalledUnreadable, installedUnreadableDetail
+	}
+	if c.Reference.SHA256 == "" || c.Reference.Failure != FailureNone {
 		return ProvenanceUnavailable, unavailableDetail
 	}
 	if c.Installed.SHA256 != c.Reference.SHA256 {
