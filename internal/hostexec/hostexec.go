@@ -21,6 +21,10 @@ const (
 	KubectlPath = "/usr/bin/kubectl"
 	// CtrPath is the static ctr built alongside containerd (ADR-16 image import).
 	CtrPath = "/usr/bin/ctr"
+	// ContainerdPath is the containerd daemon binary. The provider execs it
+	// only for `containerd config dump` (ADR-20 V7 self-report), which reads
+	// the config file and never contacts the daemon.
+	ContainerdPath = "/usr/bin/containerd"
 	// SystemctlPath is the base image's systemctl (Hadron has a merged /usr).
 	SystemctlPath = "/usr/bin/systemctl"
 	// EtcdctlPath is the etcdctl extracted from the verified etcd image (ADR-12-A1).
@@ -92,6 +96,12 @@ func Ctr() Command {
 	return Command{Path: CtrPath, Env: []string{}}
 }
 
+// Containerd returns containerd with an empty environment, for the same reason
+// as Ctr: CONTAINERD_ADDRESS and friends must not alter what it reports.
+func Containerd() Command {
+	return Command{Path: ContainerdPath, Env: []string{}}
+}
+
 // Systemctl returns systemctl with an empty environment, so SYSTEMD_OFFLINE
 // cannot turn a restart into a successful no-op and the bus cannot be rerouted.
 func Systemctl() Command {
@@ -100,7 +110,7 @@ func Systemctl() Command {
 
 // Paths lists every binary the provider executes, for the image checks.
 func Paths() []string {
-	return []string{KubeadmPath, KubectlPath, CtrPath, SystemctlPath, EtcdctlPath}
+	return []string{KubeadmPath, KubectlPath, CtrPath, SystemctlPath, EtcdctlPath, ContainerdPath}
 }
 
 func withProxy(env []string, lookup LookupFunc) []string {

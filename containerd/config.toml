@@ -44,16 +44,40 @@ disabled_plugins = ["io.containerd.internal.v1.opt", "io.containerd.differ.v1.er
 
 # ADR-19 U1: the second persistent /opt exec. The image-verifier bindir plugin is
 # compiled in and enabled by default (builtins.go:27, plugins/imageverifier/
-# plugin.go:76-94) and runs up to max_verifiers executables from bin_dir on every
+# plugin.go:30-41) and runs up to max_verifiers executables from bin_dir on every
 # transfer-service pull - which is the path CRI image pulls take - with the power to
 # reject the pull (pkg/imageverifier/bindir/bindir.go:58-118). Its default bin_dir
 # is the persistent /opt/containerd/image-verifier/bin (plugins/imageverifier/
 # path_unix.go:21). There is no `disable` key, so point it at an image-only
-# directory instead; the image ships that directory empty and a missing or empty
-# bin_dir is an explicit "OK" with no exec (bindir.go:60-78), i.e. exactly today's
-# behavior on a stock node, minus the persistent directory.
+# directory instead.
+#
+# ADR-20: that directory no longer ships empty. It holds exactly one entry, the
+# image's own provider-kubernetes-image-verifier, which refuses a pull that
+# re-points a reference images.lock pins at a digest the build did not attest
+# (R-IMGPROV). Three properties of this plugin are therefore load-bearing:
+#   - os.ReadDir lists DIRECTORIES too, and bindir execs every entry it lists.
+#     An exec that fails (a directory, a 0644 file, a wrong-architecture binary)
+#     is returned as an ERROR, which fails the pull rather than merely rejecting
+#     it (bindir.go:91, versus the mere rejection at :94-99), so a single bad
+#     entry blocks every pull on the node.
+#     scripts/verify-image-files.sh check (13) asserts bin_dir holds exactly one
+#     entry and that it is a regular file, for exactly that reason.
+#   - entries run in sorted name order and everything past max_verifiers is
+#     SKIPPED while the pull still SUCCEEDS (bindir.go:81-83; measured: 11
+#     entries with the cap at 10 -> pull allowed, 10 verifiers run). A low cap
+#     would let names sorting ahead of ours shadow the control out, and
+#     max_verifiers = 0 skips the FIRST entry too, i.e. disables every verifier
+#     silently. A higher cap can only ever ADD rejections. So the value is pinned
+#     at today's default rather than inherited from a future one.
+#   - a per_verifier_timeout kill counts as a rejection, not as an error. The
+#     verifier's own watchdog allows the pull after 2s, well inside this budget
+#     (cmd/provider-kubernetes-image-verifier/main.go, watchdogBudget).
+# Both values are upstream's defaults today (plugins/imageverifier/plugin.go:43-47;
+# confirmed against the shipped v2.3.5 binary with `containerd config dump`).
 [plugins."io.containerd.image-verifier.v1.bindir"]
   bin_dir = "/usr/lib/containerd/image-verifier/bin"
+  max_verifiers = 10
+  per_verifier_timeout = "10s"
 
 # ADR-19 U1: the third persistent /opt exec. NRI is compiled in and enabled by
 # default (builtins.go:31, plugins/nri/plugin.go:27-38, internal/nri/config.go:48-53)
@@ -87,8 +111,114 @@ disabled_plugins = ["io.containerd.internal.v1.opt", "io.containerd.differ.v1.er
 [plugins."io.containerd.nri.v1.nri"]
   plugin_path = "/usr/lib/nri/plugins"
 
+# ADR-20: keep CRI image pulls on the TRANSFER SERVICE, which is the only pull
+# path the image verifier above ever sees.
+#
+# CheckLocalImagePullConfigs (internal/cri/config/config.go:560 at v2.3.5, setting
+# the flag at :617) sets UseLocalImagePull = true -- which bypasses the image
+# verifier entirely -- when
+# ANY of SEVEN image-config conditions holds: registry.mirrors, registry.configs
+# or registry.auths non-empty; discard_unpacked_layers = true;
+# image_pull_with_sync_fs = true; disable_snapshot_annotations = false (note the
+# inversion); or max_concurrent_downloads != 3, a plain performance knob compared
+# against a hardcoded literal. MEASURED on v2.3.5: with mirrors, auths or configs
+# set, a pull that a rejecting verifier would have refused was allowed, while
+# `ctr images pull` on the same daemon at the same moment was still refused --
+# and `containerd config dump` still reported use_local_image_pull = false in
+# every case. The dump does NOT reveal the fallback; only a Warnf in the daemon
+# log does.
+#
+# So the value is pinned at today's default, which makes an operator's change to
+# it a visible diff, and NONE of the seven conditions is set anywhere in this
+# file: for each of them, ABSENCE is what keeps the non-bypassing default.
+# image_exec_path_test.go and scripts/verify-image-files.sh both assert that
+# absence set, because adding one of those keys is the quiet, easy mistake.
+#
+# The pin lives in THIS table and not in the version-2
+# [plugins."io.containerd.grpc.v1.cri"] table below, because the v2 -> v4
+# migration for the image service copies a FIXED list of keys (plugins/cri/images/
+# plugin.go:196-258 migrateConfig, key lists at :211-218 and :253-257: registry,
+# image_decryption,
+# max_concurrent_downloads, image_pull_progress_timeout, image_pull_with_sync_fs,
+# stats_collect_period, sandbox_image, and snapshotter /
+# disable_snapshot_annotations / discard_unpacked_layers from the `containerd`
+# sub-table) and use_local_image_pull is NOT one of them. MEASURED on v2.3.5:
+# setting it in the v2 cri table leaves the dump at `false` with only an "Ignoring
+# unknown key in TOML for plugin ... plugin=io.containerd.cri.v1.runtime" warning,
+# i.e. the pin would be a silent no-op; setting it here is honored. The migration
+# MERGES into this table (plugin.go:184-193), so the two schemas coexist.
+[plugins."io.containerd.cri.v1.images"]
+  use_local_image_pull = false
+
+  # ADR-20 ordering condition (security review): every BUNDLED reference is
+  # pinned, not just the sandbox, so that the kubelet's image GC cannot evict one.
+  #
+  # Why it has to land with the verifier. The verifier converts a silent
+  # integrity failure into a loud availability one, and the realistic trigger is
+  # not an attacker: a recompressing pull-through mirror or an upstream tag
+  # re-point is enough. If image GC evicts a bundled image (kubelet only evicts
+  # images no container currently uses -- a control-plane image idle on a node
+  # under disk pressure qualifies) and the re-pull is then REFUSED, that
+  # component cannot restart and there is no local recovery path. Pinning is what
+  # keeps the bundled set out of GC's reach: containerd labels every image whose
+  # name matches a pinned_images VALUE with io.cri-containerd.pinned, which makes
+  # CRI report it pinned, which makes the kubelet's GC skip it (getLabels,
+  # internal/cri/server/images/image_pull.go:421-429). The label is applied to
+  # images this node IMPORTED too, not only pulled ones: the CRI image service
+  # adopts them through UpdateImage, both on the containerd image event
+  # (internal/cri/server/events.go:386-392) and at daemon start
+  # (internal/cri/server/images/check.go:65), so the air-gapped boot import is
+  # covered. Nothing here is resolved or pulled at startup, so this is safe with
+  # no registry access.
+  #
+  # The entries are GENERATED at build time from the shipped images.lock, exactly
+  # as sandbox_image is generated from kubeadm, because the refs are
+  # version-specific: the Dockerfile inserts one `bundled-<name> = "<ref>"` line
+  # per lock entry after the header below, and scripts/verify-image-files.sh
+  # check (13) asserts on the SHIPPED image that every lock ref is pinned. The
+  # keys are arbitrary labels upstream ("sandbox" is the only one with meaning);
+  # the bundled- prefix keeps them from ever colliding with it and makes their
+  # provenance obvious in `containerd config dump`. pause appears twice -- here
+  # and as `sandbox` via the sandbox_image migration -- which is harmless,
+  # because the pin matches on the VALUE.
+  [plugins."io.containerd.cri.v1.images".pinned_images]
+
 [plugins."io.containerd.grpc.v1.cri"]
   sandbox_image = "registry.k8s.io/pause:3.10.1"
+
+  # ADR-20: the cheapest enforcement available for the commonest of those seven
+  # conditions. ValidateImageConfig refuses `mirrors` outright when config_path is
+  # set ("`mirrors` cannot be set when `config_path` is provided",
+  # internal/cri/config/config.go:508-519, the error at :514), so an operator who
+  # reaches for the
+  # deprecated mirror form gets containerd's own immediate failure instead of a
+  # silently unverified pull path. MEASURED on v2.3.5 what that failure looks
+  # like: the images plugin and every dependent plugin -- including
+  # io.containerd.grpc.v1.cri -- "failed to load plugin" with that exact message,
+  # the CRI image API answers Unimplemented (so the kubelet gets no runtime at
+  # all), and containerd itself keeps running. Impossible to miss in effect, but
+  # note the log LEVEL is warning and the daemon does not exit, so the signal is
+  # "CRI is gone", not "containerd died". The MODERN form -- this directory plus
+  # certs.d/<host>/hosts.toml -- does NOT trigger the fallback (measured; upstream
+  # asserts it too, config_test.go "Registry.ConfigPath and Headers don't trigger
+  # local pull"), so the remedy a refusal message points at stays available.
+  #
+  # The directory ships EMPTY and that is a no-op: nothing stats config_path
+  # itself, and a host with no certs.d/<host> entry resolves to the default
+  # registry host (config.HostDirFromRoot -> ErrNotFound -> ConfigureHosts' default
+  # host, core/remotes/docker/config/hosts.go:293-303 and :78-135), on the transfer
+  # path (internal/cri/server/images/image_pull.go:316 registry.WithHostDir) as
+  # well as the legacy one (:496 registryHosts).
+  #
+  # It stays in the version-2 table rather than moving next to the pin above, and
+  # that placement is deliberate: `registry` IS a migrated key, and the migration
+  # OVERWRITES the destination table with the v2 value, so a config_path parked in
+  # the v4 table could be silently replaced by an operator drop-in that sets only
+  # mirrors -- which is the bypass, with no validation error. Keeping it in the
+  # same table an operator would write `mirrors` into is what makes the loud
+  # failure fire.
+  [plugins."io.containerd.grpc.v1.cri".registry]
+    config_path = "/etc/containerd/certs.d"
 
   [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]
     runtime_type = "io.containerd.runc.v2"

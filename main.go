@@ -36,6 +36,7 @@ import (
 	"github.com/kairos-io/provider-kubernetes/internal/provider"
 	"github.com/kairos-io/provider-kubernetes/internal/status"
 	"github.com/kairos-io/provider-kubernetes/internal/unitmigrate"
+	"github.com/kairos-io/provider-kubernetes/internal/verifierreport"
 	"github.com/kairos-io/provider-kubernetes/version"
 )
 
@@ -347,6 +348,13 @@ func runImportImages(args []string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	logrus.Infof("provider-kubernetes import-images %s: verifyOnly=%t", version.Version, verifyOnly)
+	// ADR-20 V7: report what was OBSERVED about the pull-time verifier's
+	// configuration. It runs BEFORE Import because Import's summary line must
+	// stay the last line this command logs, in both modes (including
+	// --verify-only) and before Import's not-bundled early return. It has its
+	// own context, created from Background, so Import's budget is untouched,
+	// and it has no return value: it can never change the exit code below.
+	verifierreport.ObserveAndLog(context.Background(), verifierreport.Options{})
 	// Import's summary line carries the outcome and must stay the last line this
 	// command logs (CI, the release gate and the e2e tests read it as such).
 	res := imageimport.Import(ctx, kubeadm.CtrRunner(), verifyOnly)

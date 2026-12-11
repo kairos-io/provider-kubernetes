@@ -279,9 +279,14 @@ lookups inside the read-only OS image:
   instead of `/opt/containerd/image-verifier/bin` (it runs binaries from there on
   every image pull); and NRI launches plugins from `/usr/lib/nri/plugins` instead of
   `/opt/nri/plugins` (it launches every executable found there at each containerd
-  start, and an NRI plugin can rewrite every container's OCI spec). Both image-only
-  directories ship empty. NRI itself stays enabled, so plugins that connect over the
-  NRI socket keep working.
+  start, and an NRI plugin can rewrite every container's OCI spec). The NRI directory
+  ships empty. The image-verifier directory deliberately does **not**: it ships exactly
+  one entry, `provider-kubernetes-image-verifier`, which pins bundled image references
+  at pull time (see [Runtime image trust](#runtime-image-trust-r-imgprov)). That it
+  holds exactly one root-owned, executable, regular file is asserted at build time,
+  because containerd treats its own exec failure as a refusal: a mis-moded or
+  wrong-architecture entry there would block **every** image pull on the node. NRI
+  itself stays enabled, so plugins that connect over the NRI socket keep working.
 
 One `/opt` path is **not** closed, because containerd offers no setting for it: its
 CRI pod-sandbox code calls the deprecated NRI v0.1 client on every sandbox
@@ -446,16 +451,283 @@ zero pull attempts. A benign pull on a connected node also no longer changes wha
 executes, since the attested content is already local and the pull only re-points
 the name to the signed index.
 
-This is an **accepted, documented risk, not a mitigated one.** The remaining
-triggers are an operator pod referencing a control-plane tag with
-`imagePullPolicy: Always`, and kubelet image garbage collection evicting a
-bundled image under disk pressure (only the sandbox image is pinned by default).
-The e2e suite detects attestation drift (IR-10 (d)) but detection is not
-prevention: it runs in CI, where the registry is trusted, so treat it as a
-regression gate on containerd's resolution semantics rather than as a control.
-Prevention -- pinning the bundled references so image GC cannot evict them, and
-refusing to pull when the bundle already satisfied every reference -- is not
-built yet.
+#### What is enforced at pull time
+
+The gap above is now closed at its source, for bundled references, by a
+containerd **bindir image verifier**: `provider-kubernetes-image-verifier`, the
+single entry in `/usr/lib/containerd/image-verifier/bin`. containerd execs it as
+root on every CRI image pull, with the reference and the digest that reference
+just resolved to, **before the content is used**, and refuses the pull if it
+exits non-zero. The verifier reads `images.lock` -- through the same hardened,
+no-follow, owner- and mode-checked walk the boot import uses -- and refuses when
+a reference the lock pins resolved to a digest that entry does not attest.
+
+State the property precisely: **the tag-to-digest binding of the references in
+`images.lock` is checked at pull time against the digest recorded at build
+time.** It is *not* runtime signature verification -- no signature is checked on
+the node, and cosign never runs there. What the verifier does is re-impose the
+build-time attestation on the one mapping containerd never authenticates.
+
+Everything else is allowed, by design and necessarily: the verifier runs on
+*every* CRI pull, so references the lock does not list -- every workload image on
+the node -- must pass through untouched. This is a pin on the bundled references,
+not an image policy engine. Digest-only references are out of scope too, since
+they do not rely on the tag-to-digest binding and containerd already
+authenticates their bytes. Entries recorded as unsigned (`verified: false`) are
+still pinned, to the digest that was bundled; a refusal labels those
+`UNSIGNED bundle pin` and never claims they were attested.
+
+It is built to fail **open** on anything it cannot determine -- an absent,
+unreadable or non-canonical `images.lock`, argv it cannot parse, a digest with no
+algorithm at all -- and loudly, on its own syslog channel, because containerd
+discards an allowing verifier's output entirely. Failing closed there would block
+every pull on the node, including the repair container an operator would need, on
+the strength of a file mode; and every input that could cause it is writable only
+by someone who can already replace the verifier itself.
+
+The IR-10 drift detectors remain, re-cast: they are a regression gate *behind*
+this control -- they still cover the paths it cannot see (below) -- not the
+mitigation.
+
+#### What this does not cover
+
+- **An operator can switch it off, and the config dump will not say so.**
+  containerd routes CRI pulls through its legacy puller, which consults no
+  verifier, whenever any of `registry.mirrors`, `registry.configs`,
+  `registry.auths`, `discard_unpacked_layers`, `image_pull_with_sync_fs`,
+  `disable_snapshot_annotations = false` or `max_concurrent_downloads` other than
+  3 is set -- the last of which is a plain performance knob, compared against a
+  hardcoded 3, so tuning it for a slow link costs you image verification.
+  `containerd config dump` still reports `use_local_image_pull = false` in that
+  state, so the obvious instrument does not reveal it. The daemon log does, once
+  per start:
+
+  ```sh
+  sudo journalctl -u containerd --no-pager | grep -i 'local image pull mode'
+  ```
+
+  **To mirror a registry, use `registry.config_path` with
+  `certs.d/<host>/hosts.toml`**, which keeps the verifier in the pull path. The
+  shipped configuration already sets `config_path`, and that is deliberate: it
+  makes the deprecated `registry.mirrors` form (removed in containerd 2.4) fail
+  instead of bypassing silently. Be ready for how it fails, because it is loud but
+  not obvious -- containerd refuses to load the CRI image plugin
+  (`invalid cri image config: mirrors cannot be set when config_path is
+  provided`), every plugin depending on it goes with it, the CRI API then answers
+  `Unimplemented` so the kubelet has no runtime at all, and **containerd itself
+  keeps running**. A node in that state looks like a kubelet problem; it is a
+  containerd config problem.
+
+  Two further settings to leave alone: `max_verifiers` must not be `0`, which
+  disables every verifier rather than merely capping them, and raising the entry
+  count in `bin_dir` beyond `max_verifiers` silently drops the excess in lexical
+  order, which could crowd this verifier out of the invocation set.
+
+  Replacing `/etc/containerd/config.toml` wholesale is worse than disabling the
+  pin: it reverts `bin_dir` to containerd's default under the persistent,
+  writable `/opt`, which is the hazard the exec-hygiene work above exists to
+  close.
+- **Root on the node defeats it.** In particular `ctr -n k8s.io images tag`
+  re-points a tag with **no pull at all**, so the verifier never sees it, and
+  `ctr images pull --local` and `ctr content fetch` are not gated either. These
+  are the paths the IR-10 detectors still cover.
+- **It gates pulls, not what is running.** A container started earlier keeps its
+  content, and an image already in the store is never re-pulled, so the verifier
+  never sees it. Nothing re-verifies the existing store.
+- **The boot import is not gated** -- an import is not a pull. Bundle trust there
+  is still `CheckTarPinned` plus the build-time cosign verification.
+- **An attack and a legitimate retag are indistinguishable**, deliberately. The
+  operational consequence is worth knowing before meeting it: if an upstream tag
+  is re-pushed, or a pull-through mirror re-compresses layers or rewrites media
+  types so the index digest changes, pulls of that reference are refused
+  node-wide until the OS image is rebuilt with a new lock. The remedies are a
+  digest-preserving mirror, a digest reference, or that rebuild.
+- **A non-sha256 digest refuses bundled pulls.** Deliberate: allowing an
+  algorithm we cannot compare would let a registry skip the pin by spelling the
+  digest differently. The trade is bounded to the bundled references and fails
+  loudly in CI rather than silently on a node.
+- **The pull path now depends on this binary.** Its mode, architecture, static
+  linking and liveness, and the shared lock walk it uses, affect every pull on
+  the node rather than only boot. It carries a self-imposed 2 s budget inside
+  containerd's 10 s one, and a crash in it allows the pull rather than refusing.
+
+**Status: R-IMGPROV is prevented at the pull for `images.lock` references on a
+default-configured node.** The image build asserts that the shipped verifier is
+the sole, root-owned, statically linked, correct-architecture entry in its
+directory, and runs it against the shipped `images.lock` three times -- allowing
+an unlisted reference, allowing a bundled one at its attested digest, and
+refusing it at another -- so a build that silently failed open cannot ship.
+
+**The severity is Low rather than Medium**, because a node now reports what the
+provider could observe about this control at every boot. The
+`provider-kubernetes-image-import` unit logs one `verifier-report:` line per
+observed fact -- the configured `bin_dir` and that directory's single entry, the
+verifier plugin's own `max_verifiers` and `per_verifier_timeout`, whether the
+plugin is listed in `disabled_plugins`, the CRI image-pull settings that route a
+pull around every verifier, whether the running daemon reports a
+deprecated-registry fallback, and whether containerd's default `bin_dir` under
+the persistent `/opt` exists -- each tagged with the instrument it came from and
+one of `ok` / `unexpected` / `unobserved`.
+
+Read it for what it is. It is a list of observations, not a verdict: nothing in
+it shows that any individual pull was routed through the verifier, and
+`unexpected=0` is not evidence that the pin was applied to anything. The
+settings come from `containerd config dump`, which re-reads
+`/etc/containerd/config.toml` rather than asking the daemon, so each such fact
+is reported `unobserved` unless the file can be shown to predate containerd's
+start -- doubt is never reported as `ok`. That check compares file and process
+timestamps, so it catches an accident, not tampering. Note which way the
+evasions run: *backdating* the mtime does not hide an edit, it opens the gate,
+and the dump then renders the edited value `unexpected` at error. What hides an
+edit is leaving the mtime fresh, which buries the values behind `unobserved` for
+one boot, or editing the file, using it, and restoring it. An `unexpected` fact logs at error level and
+`unobserved` at warning; neither changes the unit's exit code, and the report
+cannot fail a boot.
+
+```sh
+sudo journalctl -u provider-kubernetes-image-import --no-pager | grep verifier-report:
+```
+
+Grep the prefix rather than filtering by priority: the most dangerous state this
+report can be in -- a config edited after containerd started, so the file no
+longer describes the running daemon -- is reported `unobserved` at warning, not
+error.
+
+A boot whose clock is wrong produces that same shape with nothing edited, and the
+report says so. Measured on a real node booted with its RTC 35 days behind the
+image's build date: nine of the twelve facts came back `unobserved` while the
+config was untouched. The cause is that the two independent estimates of
+containerd's start are stamped against different clocks -- `/proc/<pid>` mtime is
+fixed at the clock as it read when the daemon started, while the kernel recomputes
+`btime` against the current clock -- so an NTP step after containerd started makes
+them diverge by the size of the step, and no file mtime on the box can then be
+ordered against the daemon's start. The provider takes the *earlier* estimate, so
+the gate closes and doubt is still never reported as `ok`.
+
+The same stale clock produces a second shape, depending on a race the provider
+does not control: if the report runs *before* the clock is stepped, both
+estimates come off the same wrong clock and agree, and what gives it away is
+instead the config's mtime being in the future relative to the node's own clock.
+The import unit has no ordering against `time-sync.target`, so either outcome is
+normal.
+
+In every one of these cases the detail reports only the ordering observation that
+held -- the mtime is not earlier than the start, the two estimates differ, or the
+mtime is in the future -- qualified by the same caveat: *a wrong or stepped clock
+and a real edit both produce it*. The report deliberately never says which. That
+is not hedging: anyone who can edit the config can also move the clock, so a
+sentence that ruled an edit out would be a sentence an attacker could summon to
+launder one.
+
+Expect this on any node whose clock is behind the image build date at boot -- a
+dead CMOS battery, a restored snapshot, or a board with no battery-backed RTC.
+Read it as "this boot could not be ordered". It does not rule out an edit, and
+there are three ways to tell the difference:
+
+- `timedatectl` and `journalctl -u systemd-timesyncd` show whether the clock
+  moved, and by how much.
+- Compare `config.toml`'s mtime against another file baked into the same image
+  (`/usr/lib/containerd/image-verifier/bin/provider-kubernetes-image-verifier`,
+  say). Image-baked files share a build
+  mtime; an edit does not.
+- **The next clean boot is the real discriminator for a persistent edit.**
+  Containerd then starts *after* the edit's mtime, the gate opens, the dump
+  re-reads the edited file, and the bad value renders `unexpected` at error. An
+  edit that survives on disk is therefore loud within one boot. An edit that is
+  used and then reverted stays invisible to any mtime-based check -- that limit
+  is inherent and is recorded in the package doc.
+
+### The content observation
+
+Beside the twelve facts the report emits one more line, which is not a fact and
+is not counted in the summary:
+
+```
+verifier-report: config=image-baked installed="/etc/containerd/config.toml" reference="/system/provider-kubernetes/containerd/config.toml" installed-sha256=... reference-sha256=... detail="..."
+```
+
+The image ships a second, unmodified copy of the very file it installs at
+`/etc/containerd/config.toml`, and this line reports whether the two are
+byte-identical. It takes five values:
+
+| Value | Meaning | Level |
+|-------|---------|-------|
+| `image-baked` | both read as regular files, bytes identical | info |
+| `differs` | both regular files, contents not identical | info |
+| `installed-not-regular` | the installed path is not a regular file (a FIFO, a symlink, a directory) | error |
+| `installed-unreadable` | the installed path could not be read as a regular file: absent, refused, or swapped mid-read | error |
+| `unavailable` | the reference copy could not be read, so no comparison was made | warn |
+
+Both installed-side values log at **error** on purpose. Deleting or replacing
+`/etc/containerd/config.toml` is the cheapest thing an actor who wants this line
+quiet can do -- deleting it also closes the freshness gate, so the nine
+config-file facts go `unobserved` and this line is the only one left describing
+the config. Neither move may therefore land on a quieter value. `unavailable`
+never describes a failure on the installed side -- but nor does it mean the
+installed file read cleanly: a missing reference copy stops the comparison
+before the installed file is opened. Its text says nothing about the installed
+file either way.
+
+`differs` logs at **info**, and it names no cause. A difference fires on an
+added comment exactly as readily as on a weakened setting, so it carries no
+hazard information the nine value facts do not already carry -- those are where
+a weakening shows up, each tied to a documented bypass. What this line adds is
+*coverage*: the nine facts watch nine enumerated keys, so they say nothing about
+`sandbox_image`, the generated `pinned_images` table, an added `imports`, or
+whatever a future containerd release introduces. This line covers the whole
+file. It is also the only observation in the report that involves no clock, so
+it still renders on a node whose clock is wrong and whose nine config-file facts
+have gone `unobserved`.
+
+To find out what differs, diff the two paths the line names.
+
+Expect `differs` permanently if you customize the installed file -- through a
+cloud-config `write_files` stage that re-applies it on every boot, or by adding
+`/etc/containerd` to your bind mounts. `/etc/containerd` is **not** persistent
+on Kairos by default (it is an ephemeral tmpfs overlay, and `/etc/containerd` is
+not one of the `PERSISTENT_STATE_PATHS`), so both files are restored from the
+same image on every boot and move together across an upgrade or a rollback. A
+one-off edit made by hand does not survive a reboot, and a difference therefore
+means a live, same-boot change or a deliberate, re-applied customization -- not
+accumulated drift.
+
+**A match is not assurance, and the report says so on every run.** It describes
+the two files as they were read during this run (they are hashed one after the
+other, not atomically). It does not show which bytes the running daemon parsed,
+which is why the closing `not-observed=` line carries that as clause (6), and
+why a match never resolves an `unobserved` fact. Nor does it show that the
+reference copy is the one the image shipped -- the code compares two paths and
+observes nothing about the reference copy's provenance -- which is clause (7).
+Three further limits are worth knowing explicitly:
+
+- Restore the canonical file **without restarting containerd** and this line
+  reads `image-baked` while the daemon still runs the configuration it parsed at
+  start. The freshness gate catches that case; this comparison cannot.
+- A bind mount placed over `/etc/containerd/config.toml` in the daemon's
+  namespace leaves the on-disk file pristine while containerd parsed something
+  else. That is stable rather than a race, and it is the strongest single reason
+  this line may not license anything.
+- It covers one file, not the effective configuration. `containerd config dump`
+  merges the binary's own defaults, and `registry.config_path` points at
+  `/etc/containerd/certs.d`, which this does not cover.
+
+Both the installed file and the reference copy are root-writable, so this raises
+the cost for an actor who can write `/etc/containerd` but not the image -- a
+`hostPath` mount, a config-management agent, a mistake -- and not for root. An
+attacker who can modify the image *build* gets a consistent pair for free, so
+this line inherits the trust of the existing off-box machinery (provenance,
+SBOM, digest-pinned bases) and adds nothing to it. The report never repairs the
+file.
+
+Two of those facts exist because the first implementation did not have them, and
+the gap was measured rather than argued. `max_verifiers = 0` is a one-token edit
+in the verifier plugin's own table (upstream compares `(i+1) > max_verifiers`, so
+zero skips the first entry too, disabling every verifier), and adding the plugin
+to `disabled_plugins` has the same effect while `containerd config dump` still
+renders the table. On a live node, either one left a pull of a bundled reference
+at a drifted digest SUCCEEDING while the report read `ok` for every fact it then
+had. A self-report blind to the off-switches in its own control's configuration
+is worse than no report, because it reads as reassurance.
 - **`etcdctl` and `etcdutl`** are not downloaded separately: they are extracted
   from that verified etcd image, so they come from an attested digest and match
   the etcd version kubeadm deploys. CI checks that the shipped `/usr/bin` binaries

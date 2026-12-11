@@ -33,44 +33,19 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/kairos-io/provider-kubernetes/internal/hostexec"
+	"github.com/kairos-io/provider-kubernetes/internal/imagelock"
 	"github.com/kairos-io/provider-kubernetes/internal/kubeadm"
 )
 
 // Bounds on one tarball file and the whole bundle (ADR-16-A2 O-4).
 const (
-	minTarballSize    = 2560
-	maxTarballSize    = 1 << 30 // 1 GiB
-	maxBundleTotal    = 4 << 30 // 4 GiB
-	maxReaddirEntries = 1024
-	maxUnlistedWarn   = 16
-	maxUnlistedName   = 128
+	minTarballSize  = 2560
+	maxTarballSize  = 1 << 30 // 1 GiB
+	maxBundleTotal  = 4 << 30 // 4 GiB
+	maxUnlistedWarn = 16
+	maxUnlistedName = 128
 	// errorDetailCap bounds sanitized ctr stderr retained in a log line.
 	errorDetailCap = 1024 // 1 KiB
-)
-
-// Reason is the closed set of reasons an entry, or the whole bundle, was
-// refused (ADR-16-A2 decision 8).
-type Reason string
-
-// The closed Reason enum. Every refusal/failure Import reports uses exactly
-// one of these.
-const (
-	ReasonDirUnsafe    Reason = "dir-unsafe"
-	ReasonAnchorUnsafe Reason = "anchor-unsafe"
-	ReasonLockMissing  Reason = "lock-missing"
-	ReasonLockInvalid  Reason = "lock-invalid"
-	ReasonMissing      Reason = "missing"
-	ReasonSymlink      Reason = "symlink"
-	ReasonNotRegular   Reason = "not-regular"
-	ReasonOwner        Reason = "owner"
-	ReasonMode         Reason = "mode"
-	ReasonSize         Reason = "size"
-	ReasonDevice       Reason = "device"
-	ReasonTarStructure Reason = "tar-structure"
-	ReasonManifest     Reason = "manifest"
-	ReasonConfigDigest Reason = "config-digest"
-	ReasonCtrFailed    Reason = "ctr-failed"
-	ReasonDeadline     Reason = "deadline"
 )
 
 // Outcome is the closed enum reported in the one summary line Import always
@@ -116,42 +91,6 @@ type StdinRunner interface {
 	RunStdin(ctx context.Context, stdin *os.File, args ...string) (kubeadm.Result, error)
 }
 
-// preparedBundle is what a successful walkBundle() returns: the open bundle
-// directory (or, on a platform without a real implementation, nothing --
-// walkBundle always errors there) ready for per-entry tarball opens, plus
-// facts gathered once for the whole bundle. Defined here (not per-platform)
-// so Import's orchestration logic needs no build tag; bundle_linux.go and
-// bundle_other.go each provide the platform's walkBundle.
-type preparedBundle interface {
-	// LockData returns images.lock's raw bytes.
-	LockData() []byte
-	// OpenTarball opens name (a lock-listed tarball name) with the O-3 file
-	// rules and returns it positioned at offset 0, or a Reason/detail.
-	OpenTarball(name string, minSize, maxSize int64, missingReason Reason) (*os.File, Reason, string)
-	// Unlisted returns every images-dir entry that is not images.lock and not
-	// a key of lockedNames (bounded scan, O-3).
-	Unlisted(lockedNames map[string]bool) []string
-	// ReadOnly reports the images dir's fstatfs ST_RDONLY bit (informational
-	// only -- never gates import).
-	ReadOnly() bool
-	// Close releases any resources walkBundle opened.
-	Close()
-}
-
-// bundleError is a whole-bundle refusal (as opposed to a single entry): the
-// directory walk, the anchor, or images.lock itself is unsafe or unreadable.
-type bundleError struct {
-	reason Reason
-	detail string
-}
-
-func (e *bundleError) Error() string { return string(e.reason) + ": " + e.detail }
-
-// errNotBundled is walkBundle's sentinel for the ONE case that is not a
-// refusal: /system/provider-kubernetes itself does not exist (ADR-16-A2
-// decision 3 -- this image variant simply did not bundle anything).
-var errNotBundled = errors.New("not-bundled")
-
 // Import imports every images.lock-listed tarball under hostexec.BundleDir
 // into containerd's k8s.io namespace (ADR-16-A2). With verifyOnly it runs
 // every check but never calls runner (`import-images --verify-only`): the
@@ -159,24 +98,23 @@ var errNotBundled = errors.New("not-bundled")
 // not-bundled. It always returns within ctx and never panics; every failure
 // is reflected in the returned Result and logged per-entry (decision 8/O-9).
 func Import(ctx context.Context, runner StdinRunner, verifyOnly bool) Result {
-	return doImport(ctx, runner, verifyOnly, walkBundle)
+	return doImport(ctx, runner, verifyOnly, imagelock.Walk)
 }
 
 // doImport is Import's testable core: walk is injected so unit tests can
-// supply a fake preparedBundle without touching the filesystem.
-func doImport(ctx context.Context, runner StdinRunner, verifyOnly bool, walk func() (preparedBundle, error)) Result {
+// supply a fake imagelock.Bundle without touching the filesystem.
+func doImport(ctx context.Context, runner StdinRunner, verifyOnly bool, walk func() (imagelock.Bundle, error)) Result {
 	wr, err := walk()
-	if errors.Is(err, errNotBundled) {
+	if errors.Is(err, imagelock.ErrNotBundled) {
 		logrus.Infof("image-import: %s is not present; nothing to import", hostexec.BundleDir)
 		res := Result{Outcome: OutcomeNotBundled}
 		logSummary(res)
 		return res
 	}
 	if err != nil {
-		reason, detail := ReasonDirUnsafe, err.Error()
-		var be *bundleError
-		if errors.As(err, &be) {
-			reason, detail = be.reason, be.detail
+		reason, detail := imagelock.ReasonDirUnsafe, err.Error()
+		if r, d, ok := imagelock.Refusal(err); ok {
+			reason, detail = r, d
 		}
 		logrus.Errorf("image-import: bundle refused reason=%s detail=%q", reason, detail)
 		res := Result{Outcome: OutcomeRefused}
@@ -185,9 +123,15 @@ func doImport(ctx context.Context, runner StdinRunner, verifyOnly bool, walk fun
 	}
 	defer wr.Close()
 
-	lockDoc, lockErr := ParseLock(wr.LockData())
+	// The walk never logs; the D-1 read-only-root waiver comes back as data and
+	// is logged once here, at boot, rather than on every image pull.
+	for _, n := range wr.Notes() {
+		logrus.Warnf("image-import: %s", n)
+	}
+
+	lockDoc, lockErr := imagelock.ParseLock(wr.LockData())
 	if lockErr != nil {
-		logrus.Errorf("image-import: bundle refused reason=%s detail=%q", ReasonLockInvalid, lockErr.Error())
+		logrus.Errorf("image-import: bundle refused reason=%s detail=%q", imagelock.ReasonLockInvalid, lockErr.Error())
 		res := Result{Outcome: OutcomeRefused, ReadOnly: wr.ReadOnly()}
 		logSummary(res)
 		return res
@@ -207,11 +151,11 @@ func doImport(ctx context.Context, runner StdinRunner, verifyOnly bool, walk fun
 		if ctx.Err() != nil {
 			res.Failed++
 			logrus.Errorf("image-import: failed %s ref=%s reason=%s detail=%q",
-				img.Tarball, img.Ref, ReasonDeadline, "context deadline exceeded before this entry was checked")
+				img.Tarball, img.Ref, imagelock.ReasonDeadline, "context deadline exceeded before this entry was checked")
 			continue
 		}
 
-		f, reason, detail := wr.OpenTarball(img.Tarball, minTarballSize, maxTarballSize, ReasonMissing)
+		f, reason, detail := wr.OpenTarball(img.Tarball, minTarballSize, maxTarballSize, imagelock.ReasonMissing)
 		if reason != "" {
 			res.Refused++
 			logrus.Errorf("image-import: refused %s ref=%s reason=%s detail=%q", img.Tarball, img.Ref, reason, detail)
@@ -222,14 +166,14 @@ func doImport(ctx context.Context, runner StdinRunner, verifyOnly bool, walk fun
 		if statErr != nil {
 			_ = f.Close()
 			res.Refused++
-			logrus.Errorf("image-import: refused %s ref=%s reason=%s detail=%q", img.Tarball, img.Ref, ReasonSize, statErr.Error())
+			logrus.Errorf("image-import: refused %s ref=%s reason=%s detail=%q", img.Tarball, img.Ref, imagelock.ReasonSize, statErr.Error())
 			continue
 		}
 		if totalBytes+info.Size() > maxBundleTotal {
 			_ = f.Close()
 			res.Refused++
 			logrus.Errorf("image-import: refused %s ref=%s reason=%s detail=%q",
-				img.Tarball, img.Ref, ReasonSize, fmt.Sprintf("bundle total would exceed %d bytes", maxBundleTotal))
+				img.Tarball, img.Ref, imagelock.ReasonSize, fmt.Sprintf("bundle total would exceed %d bytes", maxBundleTotal))
 			continue
 		}
 
@@ -244,7 +188,7 @@ func doImport(ctx context.Context, runner StdinRunner, verifyOnly bool, walk fun
 			_ = f.Close()
 			res.Refused++
 			logrus.Errorf("image-import: refused %s ref=%s reason=%s detail=%q",
-				img.Tarball, img.Ref, ReasonTarStructure, fmt.Sprintf("seek to 0: %v", err))
+				img.Tarball, img.Ref, imagelock.ReasonTarStructure, fmt.Sprintf("seek to 0: %v", err))
 			continue
 		}
 		totalBytes += info.Size()
@@ -280,28 +224,28 @@ func doImport(ctx context.Context, runner StdinRunner, verifyOnly bool, walk fun
 // ctr import. A run cut short by ctx is a deadline; anything else is
 // ctr-failed, with the runner error (fork/exec, signal, exit status) kept
 // after whatever ctr wrote to stderr so capDetail's tail cut never drops it.
-func runFailure(ctx context.Context, runErr error, stderr string) (Reason, string) {
+func runFailure(ctx context.Context, runErr error, stderr string) (imagelock.Reason, string) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ReasonDeadline, capDetail(kubeadm.Sanitize(fmt.Sprintf("%v: %v", ctxErr, runErr)))
+		return imagelock.ReasonDeadline, capDetail(kubeadm.Sanitize(fmt.Sprintf("%v: %v", ctxErr, runErr)))
 	}
 	detail := runErr.Error()
 	if s := strings.TrimSpace(stderr); s != "" {
 		detail = fmt.Sprintf("%s (%v)", s, runErr)
 	}
-	return ReasonCtrFailed, capDetail(kubeadm.Sanitize(detail))
+	return imagelock.ReasonCtrFailed, capDetail(kubeadm.Sanitize(detail))
 }
 
 // reasonForTarCheckErr maps a CheckTar error to its closed Reason via
 // errors.Is, defaulting to tar-structure for anything unrecognized (never
 // happens in practice: CheckTar only ever returns one of the three).
-func reasonForTarCheckErr(err error) Reason {
+func reasonForTarCheckErr(err error) imagelock.Reason {
 	switch {
 	case errors.Is(err, ErrManifest):
-		return ReasonManifest
+		return imagelock.ReasonManifest
 	case errors.Is(err, ErrConfigDigest):
-		return ReasonConfigDigest
+		return imagelock.ReasonConfigDigest
 	default:
-		return ReasonTarStructure
+		return imagelock.ReasonTarStructure
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,10 +17,11 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/kairos-io/provider-kubernetes/internal/imagelock"
 	"github.com/kairos-io/provider-kubernetes/internal/kubeadm"
 )
 
-// --- fakeBundle: a preparedBundle backed by real files on disk (so offset-0
+// --- fakeBundle: an imagelock.Bundle backed by real files on disk (so offset-0
 // and fstat identity checks on the *os.File RunStdin receives are
 // meaningful), with no filesystem-walk machinery at all. ---
 
@@ -27,6 +29,7 @@ type fakeBundle struct {
 	lockData []byte
 	dir      string
 	readOnly bool
+	notes    []string
 
 	mu     sync.Mutex
 	opened []string // every name OpenTarball was ever called with
@@ -35,9 +38,10 @@ type fakeBundle struct {
 
 func (b *fakeBundle) LockData() []byte { return b.lockData }
 func (b *fakeBundle) ReadOnly() bool   { return b.readOnly }
+func (b *fakeBundle) Notes() []string  { return b.notes }
 func (b *fakeBundle) Close()           { b.closed = true }
 
-func (b *fakeBundle) OpenTarball(name string, minSize, maxSize int64, missingReason Reason) (*os.File, Reason, string) {
+func (b *fakeBundle) OpenTarball(name string, minSize, maxSize int64, missingReason imagelock.Reason) (*os.File, imagelock.Reason, string) {
 	b.mu.Lock()
 	b.opened = append(b.opened, name)
 	b.mu.Unlock()
@@ -49,11 +53,11 @@ func (b *fakeBundle) OpenTarball(name string, minSize, maxSize int64, missingRea
 	info, statErr := f.Stat()
 	if statErr != nil {
 		f.Close()
-		return nil, ReasonNotRegular, statErr.Error()
+		return nil, imagelock.ReasonNotRegular, statErr.Error()
 	}
 	if info.Size() < minSize || info.Size() > maxSize {
 		f.Close()
-		return nil, ReasonSize, fmt.Sprintf("%d bytes, want %d..%d", info.Size(), minSize, maxSize)
+		return nil, imagelock.ReasonSize, fmt.Sprintf("%d bytes, want %d..%d", info.Size(), minSize, maxSize)
 	}
 	return f, "", ""
 }
@@ -209,14 +213,14 @@ func removeHook(h *messageHook) {
 func buildLockAndDir(t *testing.T, refs []string, missingIdx int) (lockBytes []byte, dir string) {
 	t.Helper()
 	dir = t.TempDir()
-	l := lock{
+	l := imagelock.Lock{
 		KubernetesVersion: "v1.37.0",
 		ImageRepository:   "registry.k8s.io",
-		VerifiedBy:        lockVerifiedBy{Identity: "id", Issuer: "iss"},
+		VerifiedBy:        imagelock.VerifiedBy{Identity: "id", Issuer: "iss"},
 	}
 	for i, ref := range refs {
-		tb := tarballForRef(ref)
-		l.Images = append(l.Images, lockImage{
+		tb := tarballNameForRef(ref)
+		l.Images = append(l.Images, imagelock.Image{
 			Ref: ref, Digest: "sha256:" + sha256Hex([]byte(ref)), ManifestDigest: manifestDigestForRef(ref, ref),
 			Tarball: tb, Verified: true, VerifyReason: "",
 		})
@@ -228,7 +232,7 @@ func buildLockAndDir(t *testing.T, refs []string, missingIdx int) (lockBytes []b
 			t.Fatal(err)
 		}
 	}
-	return renderLock(l), dir
+	return renderTestLock(l), dir
 }
 
 func TestDoImportSuccessAllEntriesImported(t *testing.T) {
@@ -238,7 +242,7 @@ func TestDoImportSuccessAllEntriesImported(t *testing.T) {
 	fr := &fakeRunner{}
 	logs := captureLogs(t)
 
-	res := doImport(context.Background(), fr, false, func() (preparedBundle, error) { return fb, nil })
+	res := doImport(context.Background(), fr, false, func() (imagelock.Bundle, error) { return fb, nil })
 
 	if res.Outcome != OutcomeSuccess || res.Entries != 2 || res.Imported != 2 || res.Refused != 0 || res.Failed != 0 {
 		t.Fatalf("res = %+v", res)
@@ -289,7 +293,7 @@ func TestDoImportMissingEntryFailsOnlyItself(t *testing.T) {
 	fr := &fakeRunner{}
 	logs := captureLogs(t)
 
-	res := doImport(context.Background(), fr, false, func() (preparedBundle, error) { return fb, nil })
+	res := doImport(context.Background(), fr, false, func() (imagelock.Bundle, error) { return fb, nil })
 
 	if res.Entries != 3 || res.Imported != 2 || res.Refused != 1 || res.Failed != 0 {
 		t.Fatalf("res = %+v", res)
@@ -313,7 +317,7 @@ func TestDoImportInvalidLockImportsNothing(t *testing.T) {
 	fr := &fakeRunner{}
 	logs := captureLogs(t)
 
-	res := doImport(context.Background(), fr, false, func() (preparedBundle, error) { return fb, nil })
+	res := doImport(context.Background(), fr, false, func() (imagelock.Bundle, error) { return fb, nil })
 
 	if res.Outcome != OutcomeRefused || res.Entries != 0 || res.Imported != 0 {
 		t.Fatalf("res = %+v", res)
@@ -336,7 +340,7 @@ func TestDoImportUnlistedFileNeverOpenedAndWarned(t *testing.T) {
 	fr := &fakeRunner{}
 	logs := captureLogs(t)
 
-	res := doImport(context.Background(), fr, false, func() (preparedBundle, error) { return fb, nil })
+	res := doImport(context.Background(), fr, false, func() (imagelock.Bundle, error) { return fb, nil })
 
 	if res.Unlisted != 1 {
 		t.Fatalf("Unlisted = %d, want 1", res.Unlisted)
@@ -358,7 +362,7 @@ func TestDoImportVerifyOnlyNeverCallsRunner(t *testing.T) {
 	fr := &fakeRunner{}
 	logs := captureLogs(t)
 
-	res := doImport(context.Background(), fr, true, func() (preparedBundle, error) { return fb, nil })
+	res := doImport(context.Background(), fr, true, func() (imagelock.Bundle, error) { return fb, nil })
 
 	if len(fr.calls) != 0 {
 		t.Fatalf("want 0 RunStdin calls in --verify-only mode, got %d", len(fr.calls))
@@ -378,7 +382,7 @@ func TestDoImportVerifyOnlyRefusedOnAnyRefusal(t *testing.T) {
 	fr := &fakeRunner{}
 	captureLogs(t)
 
-	res := doImport(context.Background(), fr, true, func() (preparedBundle, error) { return fb, nil })
+	res := doImport(context.Background(), fr, true, func() (imagelock.Bundle, error) { return fb, nil })
 
 	if res.Outcome != OutcomeRefused {
 		t.Fatalf("outcome = %s, want refused", res.Outcome)
@@ -398,30 +402,30 @@ func TestDoImportStructurallyInvalidTarballIsRefusedNotImported(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		content    func(t *testing.T) []byte
-		wantReason Reason
+		wantReason imagelock.Reason
 	}{
 		{
 			name:       "manifest names another ref",
 			content:    func(t *testing.T) []byte { return tarBytesForRef(t, "registry.k8s.io/pause:e2e-other", "pause") },
-			wantReason: ReasonManifest,
+			wantReason: imagelock.ReasonManifest,
 		},
 		{
 			name: "manifest is not the one the lock pins",
 			content: func(t *testing.T) []byte {
 				return tarBytesForRef(t, "registry.k8s.io/pause:3.10.2", "a-different-build")
 			},
-			wantReason: ReasonManifest,
+			wantReason: imagelock.ReasonManifest,
 		},
 		{
 			name:       "not an image archive",
 			content:    func(*testing.T) []byte { return []byte(strings.Repeat("x", 4096)) },
-			wantReason: ReasonTarStructure,
+			wantReason: imagelock.ReasonTarStructure,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			refs := []string{"registry.k8s.io/pause:3.10.2", "registry.k8s.io/etcd:3.7.0-0"}
 			lockBytes, dir := buildLockAndDir(t, refs, -1)
-			bad := tarballForRef(refs[0])
+			bad := tarballNameForRef(refs[0])
 			if err := os.WriteFile(filepath.Join(dir, bad), tc.content(t), 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -429,7 +433,7 @@ func TestDoImportStructurallyInvalidTarballIsRefusedNotImported(t *testing.T) {
 			fr := &fakeRunner{}
 			logs := captureLogs(t)
 
-			res := doImport(context.Background(), fr, false, func() (preparedBundle, error) { return fb, nil })
+			res := doImport(context.Background(), fr, false, func() (imagelock.Bundle, error) { return fb, nil })
 
 			if res.Outcome != OutcomePartial || res.Imported != 1 || res.Refused != 1 || res.Failed != 0 {
 				t.Fatalf("res = %+v, want partial with 1 imported and 1 refused", res)
@@ -453,11 +457,11 @@ func TestDoImportCtrFailureIsSanitizedAndCapped(t *testing.T) {
 	lockBytes, dir := buildLockAndDir(t, refs, -1)
 	fb := &fakeBundle{lockData: lockBytes, dir: dir}
 	fr := &fakeRunner{failFor: map[string]string{
-		tarballForRef(refs[0]): "boom near token abcdef.0123456789abcdef",
+		tarballNameForRef(refs[0]): "boom near token abcdef.0123456789abcdef",
 	}}
 	logs := captureLogs(t)
 
-	res := doImport(context.Background(), fr, false, func() (preparedBundle, error) { return fb, nil })
+	res := doImport(context.Background(), fr, false, func() (imagelock.Bundle, error) { return fb, nil })
 
 	if res.Failed != 1 || res.Imported != 0 || res.Outcome != OutcomeFailed {
 		t.Fatalf("res = %+v", res)
@@ -473,13 +477,13 @@ func TestDoImportCtrFailureIsSanitizedAndCapped(t *testing.T) {
 
 func TestDoImportRunFailureDetail(t *testing.T) {
 	ref := "registry.k8s.io/pause:3.10.2"
-	tb := tarballForRef(ref)
+	tb := tarballNameForRef(ref)
 
 	cases := []struct {
 		name       string
 		runner     *fakeRunner
 		timeout    time.Duration
-		wantReason Reason
+		wantReason imagelock.Reason
 		wantDetail []string
 		notDetail  []string
 	}{
@@ -487,7 +491,7 @@ func TestDoImportRunFailureDetail(t *testing.T) {
 			name:       "deadline hit while ctr runs",
 			runner:     &fakeRunner{waitCtx: true, failErr: errors.New("signal: killed")},
 			timeout:    20 * time.Millisecond,
-			wantReason: ReasonDeadline,
+			wantReason: imagelock.ReasonDeadline,
 			wantDetail: []string{"context deadline exceeded", "signal: killed"},
 		},
 		{
@@ -496,7 +500,7 @@ func TestDoImportRunFailureDetail(t *testing.T) {
 				failFor: map[string]string{tb: ""},
 				failErr: errors.New("fork/exec /usr/bin/ctr: no such file or directory"),
 			},
-			wantReason: ReasonCtrFailed,
+			wantReason: imagelock.ReasonCtrFailed,
 			wantDetail: []string{"fork/exec /usr/bin/ctr: no such file or directory"},
 		},
 		{
@@ -505,7 +509,7 @@ func TestDoImportRunFailureDetail(t *testing.T) {
 				failFor: map[string]string{tb: "ctr: content digest mismatch near token abcdef.0123456789abcdef\n"},
 				failErr: errors.New("exit status 1"),
 			},
-			wantReason: ReasonCtrFailed,
+			wantReason: imagelock.ReasonCtrFailed,
 			wantDetail: []string{"ctr: content digest mismatch", "[REDACTED-TOKEN]", "exit status 1"},
 			notDetail:  []string{"abcdef.0123456789abcdef"},
 		},
@@ -524,7 +528,7 @@ func TestDoImportRunFailureDetail(t *testing.T) {
 				defer cancel()
 			}
 
-			res := doImport(ctx, tc.runner, false, func() (preparedBundle, error) { return fb, nil })
+			res := doImport(ctx, tc.runner, false, func() (imagelock.Bundle, error) { return fb, nil })
 
 			if res.Failed != 1 || res.Imported != 0 || res.Refused != 0 || res.Outcome != OutcomeFailed {
 				t.Fatalf("res = %+v", res)
@@ -574,7 +578,7 @@ func TestDoImportDeadlineMarksEntriesFailed(t *testing.T) {
 	defer cancel()
 	time.Sleep(time.Millisecond) // ensure the deadline has actually passed
 
-	res := doImport(ctx, fr, false, func() (preparedBundle, error) { return fb, nil })
+	res := doImport(ctx, fr, false, func() (imagelock.Bundle, error) { return fb, nil })
 
 	if res.Failed != 2 || res.Imported != 0 || res.Refused != 0 {
 		t.Fatalf("res = %+v", res)
@@ -592,7 +596,7 @@ func TestDoImportDeadlineMarksEntriesFailed(t *testing.T) {
 
 func TestDoImportNotBundled(t *testing.T) {
 	logs := captureLogs(t)
-	res := doImport(context.Background(), &fakeRunner{}, false, func() (preparedBundle, error) { return nil, errNotBundled })
+	res := doImport(context.Background(), &fakeRunner{}, false, func() (imagelock.Bundle, error) { return nil, imagelock.ErrNotBundled })
 	if res.Outcome != OutcomeNotBundled {
 		t.Fatalf("outcome = %s, want not-bundled", res.Outcome)
 	}
@@ -601,16 +605,52 @@ func TestDoImportNotBundled(t *testing.T) {
 	}
 }
 
+// TestDoImportWholeBundleRefusal covers BOTH arms of doImport's refusal
+// handling, with reasons that tell them apart.
+//
+// Why the two cases must differ: doImport reads the fine-grained Reason out of
+// the error via imagelock.Refusal, and falls back to ReasonDirUnsafe for any
+// error it does not recognize. A single case using a plain error asserts only
+// the fallback -- and because the fallback's reason IS dir-unsafe, it would
+// pass unchanged even if Refusal never matched anything, silently collapsing
+// lock-missing, lock-invalid, anchor-unsafe, owner, mode, size, device,
+// symlink and not-regular into dir-unsafe in the journal and in status. The
+// lock-invalid case is what makes that collapse fail a test.
 func TestDoImportWholeBundleRefusal(t *testing.T) {
-	logs := captureLogs(t)
-	res := doImport(context.Background(), &fakeRunner{}, false, func() (preparedBundle, error) {
-		return nil, &bundleError{ReasonDirUnsafe, "images dir is group-writable"}
-	})
-	if res.Outcome != OutcomeRefused || res.Entries != 0 {
-		t.Fatalf("res = %+v", res)
-	}
-	if !strings.Contains(logs.joined(), "reason=dir-unsafe") {
-		t.Errorf("log output missing the dir-unsafe reason:\n%s", logs.joined())
+	for _, tt := range []struct {
+		name       string
+		err        error
+		wantReason string
+		wantDetail string
+	}{
+		{
+			name:       "a refusal from the walk carries its own reason",
+			err:        imagelock.NewRefusal(imagelock.ReasonLockInvalid, "images.lock is not canonical"),
+			wantReason: "reason=lock-invalid",
+			wantDetail: `detail="images.lock is not canonical"`,
+		},
+		{
+			name:       "an unrecognized error falls back to dir-unsafe",
+			err:        errors.New("images dir is group-writable"),
+			wantReason: "reason=dir-unsafe",
+			wantDetail: `detail="images dir is group-writable"`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			res := doImport(context.Background(), &fakeRunner{}, false, func() (imagelock.Bundle, error) {
+				return nil, tt.err
+			})
+			if res.Outcome != OutcomeRefused || res.Entries != 0 {
+				t.Fatalf("res = %+v, want outcome=refused entries=0", res)
+			}
+			if !strings.Contains(logs.joined(), tt.wantReason) {
+				t.Errorf("log output missing %s:\n%s", tt.wantReason, logs.joined())
+			}
+			if !strings.Contains(logs.joined(), tt.wantDetail) {
+				t.Errorf("log output missing %s:\n%s", tt.wantDetail, logs.joined())
+			}
+		})
 	}
 }
 
@@ -658,4 +698,65 @@ func fileIdentity(t *testing.T, path string) (dev, ino uint64) {
 	}
 	defer f.Close()
 	return fdIdentity(f)
+}
+
+// tarballNameForRef mirrors the lock's derived tarball name (every '/' and ':'
+// replaced by '_', plus ".tar"); imagelock keeps its own copy unexported.
+func tarballNameForRef(ref string) string {
+	return strings.NewReplacer("/", "_", ":", "_").Replace(ref) + ".tar"
+}
+
+// renderTestLock renders l in the canonical images.lock layout ParseLock
+// demands byte-for-byte. It is a test-only twin of imagelock's unexported
+// renderer; if the two drift, doImport's ParseLock call fails these tests
+// loudly rather than silently accepting anything.
+func renderTestLock(l imagelock.Lock) []byte {
+	var b strings.Builder
+	q := func(s string) string { return strconv.Quote(s) }
+	b.WriteString("{\n")
+	b.WriteString("  \"kubernetesVersion\": " + q(l.KubernetesVersion) + ",\n")
+	b.WriteString("  \"imageRepository\": " + q(l.ImageRepository) + ",\n")
+	b.WriteString("  \"verifiedBy\": {\"identity\": " + q(l.VerifiedBy.Identity) + ", \"issuer\": " + q(l.VerifiedBy.Issuer) + "},\n")
+	b.WriteString("  \"images\": [\n")
+	for i, img := range l.Images {
+		b.WriteString("    {\"ref\": " + q(img.Ref) + ", \"digest\": " + q(img.Digest) +
+			", \"manifestDigest\": " + q(img.ManifestDigest) + ", \"tarball\": " + q(img.Tarball) +
+			", \"verified\": " + strconv.FormatBool(img.Verified) + ", \"verifyReason\": " + q(img.VerifyReason) + "}")
+		if i < len(l.Images)-1 {
+			b.WriteString(",")
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("  ]\n}\n")
+	return []byte(b.String())
+}
+
+// TestDoImportLogsWalkNotes: the walk returns the D-1 waiver as data and
+// doImport logs exactly one "image-import: waived ..." line per note, before
+// the per-entry loop, in the journal format CI and the release gate read.
+func TestDoImportLogsWalkNotes(t *testing.T) {
+	refs := []string{"registry.k8s.io/pause:3.10.2"}
+	lockBytes, dir := buildLockAndDir(t, refs, -1)
+	notes := []string{
+		`waived group/other-writable check for "/": filesystem is read-only (mode 01777)`,
+		`waived group/other-writable check for "system": filesystem is read-only (mode 0777)`,
+	}
+	fb := &fakeBundle{lockData: lockBytes, dir: dir, notes: notes}
+	logs := captureLogs(t)
+
+	doImport(context.Background(), &fakeRunner{}, true, func() (imagelock.Bundle, error) { return fb, nil })
+
+	var got []string
+	for _, line := range strings.Split(logs.joined(), "\n") {
+		if strings.HasPrefix(line, "image-import: waived ") {
+			got = append(got, line)
+		}
+	}
+	want := []string{"image-import: " + notes[0], "image-import: " + notes[1]}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("waiver lines = %q, want %q", got, want)
+	}
+	if first := strings.Index(logs.joined(), "image-import: waived"); first < 0 || strings.Index(logs.joined(), "image-import: summary") < first {
+		t.Fatalf("waiver lines must precede the summary:\n%s", logs.joined())
+	}
 }

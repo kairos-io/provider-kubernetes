@@ -39,7 +39,29 @@ linters:
             - "!**/test/e2e/**"
           deny:
             - pkg: os/exec
-              desc: "ADR-1-A1: exec only via kubeadm.{Default,Kubectl,Ctr,Systemctl}Runner or etcdsnapshot.SaveCommand"
+              desc: "ADR-1-A1: exec only via kubeadm.{Default,Kubectl,Ctr,Containerd,Systemctl}Runner or etcdsnapshot.SaveCommand"
+        # ADR-20-A1: internal/imagelock is a leaf linked into the root-exec'd
+        # image verifier. Fast feedback only; the gate is
+        # internal/imagelock/deps_test.go's closure allow-list.
+        imagelock-leaf:
+          files:
+            - "**/internal/imagelock/*.go"
+          list-mode: strict
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix
+            - github.com/kairos-io/provider-kubernetes/internal/hostexec
+          deny:
+            - pkg: os/exec
+              desc: "ADR-20-A1: the root-exec'd verifier must not link os/exec"
+            - pkg: archive/tar
+              desc: "ADR-20-A1: the root-exec'd verifier must not link archive/tar"
+            - pkg: github.com/sirupsen/logrus
+              desc: "ADR-20-A1: the walk reports through Bundle.Notes; it must not log"
+            - pkg: github.com/kairos-io/provider-kubernetes/internal/kubeadm
+              desc: "ADR-20-A1: internal/imagelock is a leaf"
+            - pkg: github.com/kairos-io/provider-kubernetes/internal/imageimport
+              desc: "ADR-20-A1: imageimport consumes imagelock, never the reverse"
     # ADR-1-A1: no process spawning or process-wide environment mutation
     # outside the runner (a bare os.Setenv etc. would leak into every
     # subsequent os/exec call in-process).

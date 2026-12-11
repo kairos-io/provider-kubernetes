@@ -50,6 +50,7 @@ import (
 	"strings"
 
 	"github.com/kairos-io/provider-kubernetes/internal/hostexec"
+	"github.com/kairos-io/provider-kubernetes/internal/verifierreport"
 )
 
 const (
@@ -58,7 +59,10 @@ const (
 	// imageImportUnit is the boot-time oneshot that runs `import-images`.
 	imageImportUnit = "provider-kubernetes-image-import.service"
 	// containerdConfigPath holds the sandbox_image containerd resolves by ref.
-	containerdConfigPath = "/etc/containerd/config.toml"
+	// Taken from the ADR-20 V7 self-report's own constant rather than spelled
+	// again: IR-12 (h) and (j) edit this file and the report claims to describe
+	// it, so the two must not be able to drift apart.
+	containerdConfigPath = verifierreport.ConfigPath
 )
 
 var (

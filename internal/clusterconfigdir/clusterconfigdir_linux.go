@@ -9,7 +9,7 @@ import (
 )
 
 // rootPath and expectedOwnerUID are package-private seams (mirrors
-// internal/imageimport/bundle_linux.go and
+// internal/imagelock/walk_linux.go and
 // internal/unitmigrate/unitmigrate_linux.go): production always walks from
 // "/" and requires uid 0 -- neither has a runtime override anywhere in the
 // exported API. Tests point rootPath at a temp directory tree standing in
@@ -21,7 +21,7 @@ var (
 )
 
 // notPersistentOverride is S-D3-8's test seam, in the same style as
-// bundle_linux.go's readOnlyOverride (package-private, nil in production,
+// walk_linux.go's readOnlyOverride (package-private, nil in production,
 // never settable from the exported API): it lets tests simulate "/usr/local"
 // NOT being a separate mount without needing a real second filesystem.
 // Production leaves this nil and falls through to a real st_dev comparison
@@ -29,7 +29,7 @@ var (
 var notPersistentOverride func(rootFd, localFd int) bool
 
 // openDirNoFollow opens name under parentFd as a directory, refusing to
-// follow a symlink. Mirrors internal/imageimport/bundle_linux.go's helper of
+// follow a symlink. Mirrors internal/imagelock/walk_linux.go's helper of
 // the same name (and internal/unitmigrate/unitmigrate_linux.go's copy of
 // it); duplicated here rather than imported because it is unexported in both
 // packages and this task's scope is internal/clusterconfigdir only. R-19-14

@@ -3,6 +3,14 @@
 # kairos-agent discovers binaries prefixed with "agent-provider-").
 
 BINARY  ?= agent-provider-kubernetes
+# The containerd bindir image verifier (ADR-20). Deliberately NOT named
+# agent-provider-*: that prefix is kairos-agent's provider-discovery namespace,
+# and this binary is run by containerd, not by kairos-agent. Built with the same
+# LDFLAGS and the same CGO_ENABLED=0 as the provider, which the image build
+# asserts from the binary's own build info -- the final image is musl and
+# containerd execs this file on every image pull, where a failed exec does not
+# merely reject the pull, it fails it.
+VERIFIER ?= provider-kubernetes-image-verifier
 VERSION ?= dev
 GO      ?= go
 LDFLAGS := -X github.com/kairos-io/provider-kubernetes/version.Version=$(VERSION) -w -s
@@ -57,9 +65,10 @@ E2E_NIGHTLY_TIMEOUT ?= 90m
 
 all: build
 
-## build: compile the provider binary into ./bin
+## build: compile the provider binary and the containerd image verifier into ./bin
 build:
 	CGO_ENABLED=0 $(GO) build -ldflags "$(LDFLAGS)" -o bin/$(BINARY) .
+	CGO_ENABLED=0 $(GO) build -ldflags "$(LDFLAGS)" -o bin/$(VERIFIER) ./cmd/$(VERIFIER)
 
 ## test: run all tests with coverage
 test:

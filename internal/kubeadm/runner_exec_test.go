@@ -270,6 +270,7 @@ func TestExportedConstructorsMatchHostexecBuilders(t *testing.T) {
 		{"KubectlRunner", KubectlRunner(), hostexec.Kubectl(os.LookupEnv)},
 		{"CtrRunner", CtrRunner(), hostexec.Ctr()},
 		{"SystemctlRunner", SystemctlRunner(), hostexec.Systemctl()},
+		{"ContainerdRunner", ContainerdRunner(), hostexec.Containerd()},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
