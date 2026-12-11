@@ -958,6 +958,14 @@ RUN --mount=type=bind,from=kairos-init,src=/kairos-init,dst=/kairos-init \
 # forever, with nothing actually wrong. Fail the BUILD instead, where one person
 # sees it once, rather than in the field where the whole fleet sees a benign
 # alarm and learns to ignore the channel.
+#
+# The same step asserts the config fits the self-report's read cap
+# (maxConfigBytes in internal/verifierreport/content.go; a unit test keeps the
+# two numbers equal). A config over the cap hashes as a read failure, and an
+# equal-size pair over it logs config=installed-unreadable at ERROR on every
+# boot of every node, forever, with nothing wrong (R-20-A3-6). The runtime
+# classification is right -- the file could not be read whole -- so the fix
+# is that such an image never ships.
 RUN set -eu; \
     cfg=/etc/containerd/config.toml; \
     ref=/system/provider-kubernetes/containerd/config.toml; \
@@ -967,7 +975,11 @@ RUN set -eu; \
       || { echo "FATAL: could not hash ${cfg} or ${ref}" >&2; exit 1; }; \
     [ "${a}" = "${b}" ] \
       || { echo "FATAL: ${cfg} (${a}) no longer matches its reference copy ${ref} (${b}). A build step AFTER the copy -- kairos-init, or something added since -- rewrote the installed config. Move the reference copy after that step, or every node will report config=differs on every boot." >&2; exit 1; }; \
-    echo "reference config still matches the installed config after kairos-init"
+    max_config_bytes=1048576; \
+    size="$(wc -c < "${cfg}")"; \
+    [ "${size}" -le "${max_config_bytes}" ] \
+      || { echo "FATAL: ${cfg} is ${size} bytes, over the ${max_config_bytes}-byte read cap of the verifier self-report. Every node would report config=installed-unreadable at error on every boot with nothing wrong. Shrink the config or raise maxConfigBytes in internal/verifierreport/content.go together with this value." >&2; exit 1; }; \
+    echo "reference config still matches the installed config after kairos-init (${size} bytes, cap ${max_config_bytes})"
 
 # Provenance labels the Hadron base would otherwise leak into this image: its
 # revision, created, title and url point at kairos-io/hadron, so set our own.

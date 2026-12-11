@@ -662,9 +662,11 @@ Both installed-side values log at **error** on purpose. Deleting or replacing
 `/etc/containerd/config.toml` is the cheapest thing an actor who wants this line
 quiet can do -- deleting it also closes the freshness gate, so the nine
 config-file facts go `unobserved` and this line is the only one left describing
-the config. Neither move may therefore land on a quieter value. `unavailable` is
-reachable only once the installed file *has* been read, and its text says
-nothing about the installed file either way.
+the config. Neither move may therefore land on a quieter value. `unavailable`
+never describes a failure on the installed side -- but nor does it mean the
+installed file read cleanly: a missing reference copy stops the comparison
+before the installed file is opened. Its text says nothing about the installed
+file either way.
 
 `differs` logs at **info**, and it names no cause. A difference fires on an
 added comment exactly as readily as on a weakened setting, so it carries no

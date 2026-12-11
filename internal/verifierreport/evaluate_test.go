@@ -734,6 +734,10 @@ func contentVariants() []contentVariant {
 	reg := func(size int64, sum string) FileContent {
 		return FileContent{State: PathPresent, Kind: KindRegular, Size: size, SHA256: sum, Failure: FailureNone}
 	}
+	// lstatOnly is a regular file that was Lstat'ed and never opened.
+	lstatOnly := func(size int64) FileContent {
+		return FileContent{State: PathPresent, Kind: KindRegular, Size: size}
+	}
 	other := "9f8e7d6c5b4a39281706f5e4d3c2b1a09182736455647382910abcdefabcdef0"
 	return []contentVariant{
 		{"identical", ProvenanceImageBaked, ConfigContent{Installed: reg(10, goodDigest), Reference: reg(10, goodDigest)}},
@@ -763,14 +767,41 @@ func contentVariants() []contentVariant {
 			Installed: FileContent{State: PathPresent, Kind: KindRegular, Size: 10, Failure: FailureOutputCap},
 			Reference: FileContent{State: PathPresent, Kind: KindRegular, Size: 10, Failure: FailureOutputCap},
 		}},
-		{"reference missing", ProvenanceUnavailable, ConfigContent{Installed: reg(10, goodDigest), Reference: FileContent{State: PathAbsent}}},
+		// A missing or non-regular reference short-circuits collectConfigContent
+		// after the Lstats, so the installed side is never hashed: no digest, and
+		// Failure still at its zero value. Modeling it with a digest would make
+		// "unavailable means the installed file was read" look true under test,
+		// which is the false claim R-20-A3-5 removed.
+		{"reference missing", ProvenanceUnavailable, ConfigContent{
+			Installed: lstatOnly(10),
+			Reference: FileContent{State: PathAbsent},
+		}},
 		{"reference is a fifo", ProvenanceUnavailable, ConfigContent{
-			Installed: reg(10, goodDigest),
+			Installed: lstatOnly(10),
 			Reference: FileContent{State: PathPresent, Kind: KindOther},
 		}},
 		{"reference swapped after lstat", ProvenanceUnavailable, ConfigContent{
 			Installed: reg(10, goodDigest),
 			Reference: FileContent{State: PathPresent, Kind: KindRegular, Size: 10, Failure: FailureOther},
+		}},
+		// R-20-A3-7: an empty digest is "not read", never "no content", whatever
+		// Failure says. hashRegularFile cannot produce an empty digest with
+		// FailureNone today, so these states are latent -- but the first one is
+		// what a future early return in collectConfigContent would produce, and
+		// without the SHA256 == "" checks in provenance() two never-opened files
+		// would compare equal and render image-baked at info: a forged match.
+		// Mutation-proved: dropping those checks used to pass the whole suite.
+		{"neither hashed, failure none", ProvenanceInstalledUnreadable, ConfigContent{
+			Installed: FileContent{State: PathPresent, Kind: KindRegular, Size: 10, Failure: FailureNone},
+			Reference: FileContent{State: PathPresent, Kind: KindRegular, Size: 10, Failure: FailureNone},
+		}},
+		{"neither hashed, failure not run", ProvenanceInstalledUnreadable, ConfigContent{
+			Installed: lstatOnly(10),
+			Reference: lstatOnly(10),
+		}},
+		{"reference not hashed, failure none", ProvenanceUnavailable, ConfigContent{
+			Installed: reg(10, goodDigest),
+			Reference: FileContent{State: PathPresent, Kind: KindRegular, Size: 10, Failure: FailureNone},
 		}},
 	}
 }
@@ -809,6 +840,24 @@ func TestContentVariantsCoverEveryValue(t *testing.T) {
 	}
 }
 
+// installedSideFault says, independently of provenance(), whether the
+// installed side failed on its own account. It is deliberately NOT derived from
+// the variant's expected value, which would make the check circular. A
+// never-opened installed file is a fault only when nothing on the reference
+// side explains why it was not opened: a missing reference or a size mismatch
+// short-circuits the read, and that is not the installed file's failure.
+func installedSideFault(c ConfigContent) bool {
+	in, ref := c.Installed, c.Reference
+	if in.State != PathPresent || in.Kind != KindRegular {
+		return true
+	}
+	if in.Failure != FailureNone && in.Failure != FailureNotRun {
+		return true
+	}
+	shouldHaveBeenHashed := ref.State == PathPresent && ref.Kind == KindRegular && ref.Size == in.Size
+	return shouldHaveBeenHashed && in.SHA256 == ""
+}
+
 // TestContentLineNeverExoneratesTheInstalledFile is R-20-A3-1 as a test. Every
 // installed-side state must log at ERROR, and no line it can select may tell
 // the operator the installed file is not implicated. The banned phrasings are
@@ -824,8 +873,7 @@ func TestContentLineNeverExoneratesTheInstalledFile(t *testing.T) {
 		in := goodInputs()
 		in.ConfigContent = v.cc
 		rep := Evaluate(in)
-		if v.cc.Installed.State != PathPresent || v.cc.Installed.Kind != KindRegular ||
-			v.cc.Installed.Failure != FailureNone {
+		if installedSideFault(v.cc) {
 			if rep.Config.Provenance.Level() != LevelError {
 				t.Errorf("%s: an installed-side failure logs at %d, want error", v.name, rep.Config.Provenance.Level())
 			}

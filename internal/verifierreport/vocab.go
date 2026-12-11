@@ -123,10 +123,12 @@ const (
 	// config channel (security review R-20-A3-1).
 	ProvenanceInstalledUnreadable ConfigProvenance = "installed-unreadable"
 	// ProvenanceUnavailable means the REFERENCE side could not be read, so no
-	// comparison was made. It is reachable only once the installed file has been
-	// read as a regular file, so it never describes the installed side. It is
-	// the zero value's meaning too, so a Report that was never evaluated cannot
-	// render as a match.
+	// comparison was made. It never describes an installed-side failure, but it
+	// does NOT mean the installed file read cleanly either: a missing or
+	// non-regular reference short-circuits the read before the installed file
+	// is opened. Its text therefore says nothing about the installed file
+	// either way (R-20-A3-5). It is the zero value's meaning too, so a Report
+	// that was never evaluated cannot render as a match.
 	ProvenanceUnavailable ConfigProvenance = "unavailable"
 )
 

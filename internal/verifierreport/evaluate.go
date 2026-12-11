@@ -335,10 +335,15 @@ func configGate(dump ExecOutput, fr Freshness) (ok bool, detail, caveat string) 
 // in the quieter unavailable bucket.
 //
 // Every installed-side failure is tested before any reference-side one, so
-// unavailable (warn) is reachable only when the installed file WAS read as a
-// regular file. The installed side can therefore never land in the bucket whose
-// text says nothing about it -- including when it is swapped between the Lstat
-// and the open, which surfaces as a hash failure and is caught below.
+// unavailable (warn) never describes an installed-side failure: either the
+// installed file was read cleanly, or a reference-side fault short-circuited
+// the read before the installed file was ever opened (collectConfigContent
+// returns after the two Lstats when the reference is absent or not regular).
+// unavailable's text asserts NEITHER, and must not be "improved" into a claim
+// that the installed file read cleanly -- in the short-circuit case that is
+// false, and it is the exonerating form ADR-20-A2 bans (R-20-A3-5). A swap of
+// the installed file between the Lstat and the open surfaces as a hash failure
+// and is caught below as installed-unreadable.
 func provenance(c ConfigContent) (ConfigProvenance, string) {
 	if c.Installed.State == PathPresent && c.Installed.Kind != KindRegular {
 		return ProvenanceInstalledNotRegular, installedNotRegularDetail

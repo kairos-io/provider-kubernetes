@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -227,5 +229,23 @@ func TestConfigContentIdenticalAndDifferingBytes(t *testing.T) {
 	}
 	if p, _ := provenance(got); p != ProvenanceDiffers {
 		t.Errorf("same-size different bytes = %q, want %q", p, ProvenanceDiffers)
+	}
+}
+
+// TestDockerfileSizeGuardMatchesTheReadCap keeps the build-time size guard
+// (R-20-A3-6) and maxConfigBytes equal. If they drift, either the build admits
+// a config the report cannot read -- a chronic error on every node -- or it
+// refuses one the report could read.
+func TestDockerfileSizeGuardMatchesTheReadCap(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "Dockerfile"))
+	if err != nil {
+		t.Fatalf("read Dockerfile: %v", err)
+	}
+	m := regexp.MustCompile(`max_config_bytes=([0-9]+);`).FindAllSubmatch(b, -1)
+	if len(m) != 1 {
+		t.Fatalf("want exactly one max_config_bytes=N; in the Dockerfile, found %d", len(m))
+	}
+	if got, want := string(m[0][1]), strconv.Itoa(maxConfigBytes); got != want {
+		t.Errorf("Dockerfile max_config_bytes=%s, maxConfigBytes=%s: change them together", got, want)
 	}
 }
