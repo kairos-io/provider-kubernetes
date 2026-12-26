@@ -668,6 +668,24 @@ installed file read cleanly: a missing reference copy stops the comparison
 before the installed file is opened. Its text says nothing about the installed
 file either way.
 
+**A hung filesystem degrades the report rather than blocking it.** Every
+file the report reads -- the two config copies, the config's mtime, the
+verifier directories and `/proc` -- is read with a 2-second limit per read, all
+within the report's 15-second total. A regular file on a hung mount at
+`/etc/containerd/config.toml` therefore yields `config=installed-unreadable` at
+error, with the nine config-file facts `unobserved`, a few seconds later, and
+`import-images` goes on to import the bundled images; the same hang on the
+reference copy yields `unavailable`. The report never names the hang as the
+cause, because a slow read and a hung one look the same from here.
+
+One limit remains, and it is the kernel's: on a **FUSE** mount whose daemon
+never answers, the thread left waiting cannot be interrupted, not even by
+SIGKILL, so the `import-images` process cannot exit and the
+`provider-kubernetes-image-import` unit is held to its 360-second start
+timeout, delaying kubelet. Placing such a mount over these paths needs mount
+privileges, which would equally let you hang containerd itself. Moving these
+reads into a child process that can be abandoned is planned.
+
 `differs` logs at **info**, and it names no cause. A difference fires on an
 added comment exactly as readily as on a weakened setting, so it carries no
 hazard information the nine value facts do not already carry -- those are where

@@ -133,12 +133,32 @@
 // pre-check is a guard too, not an optimization: it denies the evasion of
 // appending megabytes to blow the read cap and get the quieter unavailable.
 //
+// O_NONBLOCK closes the blocking OPEN of a FIFO and nothing else. A regular
+// file on a hung FUSE or network mount blocks the read itself -- and an Lstat
+// or Stat of it -- and no flag helps (R-20-A3-4). So every filesystem
+// observation this package makes, not only the content read, runs under
+// boundFS: in a goroutine, selected against fsOpTimeout (2s) and the caller's
+// context, which carries TotalBudget. A hung observation is reported as not
+// observed and charged to the path that hung, and the goroutine is abandoned.
+// Bounding only the content read would not have been enough: configMtime stats
+// the same path immediately afterwards, so the hang would merely have moved
+// there.
+//
+// RESIDUAL (measured, see bound.go): against a FUSE mount whose daemon never
+// answers, the abandoned thread waits uninterruptibly and the PROCESS cannot
+// exit, so import-images is still held to TimeoutStartSec -- after the report
+// and after the images are imported. Closing that needs the syscalls in a
+// child process the parent abandons; that is R-20-A3-4 stage 2.
+//
 // FORBIDDEN: the report must never repair ConfigPath. A privileged write driven
 // by a content comparison would stomp a deliberate local customization and hand
 // root a way to make the provider itself revert an operator's change.
 //
 // MUST NEVER ESCALATE. ObserveAndLog returns nothing, retries nothing, sleeps
-// on nothing, recovers any panic, and is bounded (5s per exec, 15s in total).
+// on nothing, recovers any panic -- including one raised inside a boundFS
+// goroutine, which is carried back and re-raised in the caller -- and is
+// bounded: 5s per exec, 2s per filesystem observation, 15s in total, with
+// every bound derived from the one TotalBudget context.
 // It cannot fail a boot. Emission is logs only: no Status field and no Node
 // annotation, because a per-node "the pin was not observed" value would publish
 // a weakness map to any in-cluster principal with node read (OQ-20-1 / V8).

@@ -132,14 +132,18 @@ func Collect(ctx context.Context, opts Options) Inputs {
 	// The content reads sit here, AFTER the dump and BEFORE collectFreshness,
 	// so the ordering invariant above extends to them: the config mtime is
 	// still sampled at or after every reading a write could have influenced.
-	in.ConfigContent = collectConfigContent(opts.ConfigPath, opts.RefConfigPath)
+	in.ConfigContent = collectConfigContent(ctx, opts.ConfigPath, opts.RefConfigPath)
 	in.Freshness = collectFreshness(ctx, opts)
 	// Set here, not inside collectFreshness, so every early return in there
 	// still gets a Now: the clock reading must be the last one taken.
 	in.Freshness.Now = sampleNow()
 	in.Deprecations = runBounded(ctx, opts.Ctr, "deprecations", "list")
-	in.BinDir = lstatDir(opts.BinDir, true)
-	in.LegacyBinDir = lstatDir(opts.LegacyBinDir, false)
+	// Directory reads are bounded like every other filesystem observation
+	// (R-20-A3-4): a hung mount at either path is unobserved, never a stall.
+	in.BinDir = boundFS(ctx, opts.BinDir, DirFact{State: PathUnobservable},
+		func() DirFact { return lstatDir(opts.BinDir, true) })
+	in.LegacyBinDir = boundFS(ctx, opts.LegacyBinDir, DirFact{State: PathUnobservable},
+		func() DirFact { return lstatDir(opts.LegacyBinDir, false) })
 	return in
 }
 
@@ -172,7 +176,10 @@ func runBounded(ctx context.Context, r kubeadm.Runner, args ...string) ExecOutpu
 
 func collectFreshness(ctx context.Context, o Options) Freshness {
 	var fr Freshness
-	fr.ConfigMtime = configMtime(o.ConfigPath)
+	// Bounded: this stats the same path as the content read, so bounding only
+	// the read would move the hang here rather than remove it (R-20-A3-4). A
+	// timeout is a missing mtime, which closes the freshness gate.
+	fr.ConfigMtime = boundFS(ctx, o.ConfigPath, Stamp{}, func() Stamp { return configMtime(o.ConfigPath) })
 
 	out := runBounded(ctx, o.Systemctl, "show", "containerd", "--property=MainPID", "--value")
 	if out.Failure != FailureNone {
@@ -184,14 +191,32 @@ func collectFreshness(ctx context.Context, o Options) Freshness {
 	}
 	pdir := filepath.Join(o.ProcDir, strconv.FormatUint(pid, 10))
 
-	if fi, err := os.Stat(pdir); err == nil {
-		fr.ProcMtime = Stamp{Unix: fi.ModTime().Unix(), OK: true}
-	}
-	fr.StatStart = statStart(o.ProcDir, pdir)
-	if b, ok := readCapped(filepath.Join(pdir, "cmdline")); ok {
-		fr.Cmdline, fr.CmdlineOK = splitCmdline(b), true
-	}
+	// The /proc reads are bounded as one observation. procfs does not hang on
+	// its own, but ProcDir is a path like any other and root can mount over
+	// it. A timeout leaves all three unset, so daemonStart has nothing and the
+	// gate closes.
+	p := boundFS(ctx, pdir, procFacts{}, func() procFacts { return readProcFacts(o.ProcDir, pdir) })
+	fr.ProcMtime, fr.StatStart, fr.Cmdline, fr.CmdlineOK = p.mtime, p.start, p.cmdline, p.cmdlineOK
 	return fr
+}
+
+// procFacts is the /proc portion of Freshness, carried through boundFS.
+type procFacts struct {
+	mtime, start Stamp
+	cmdline      []string
+	cmdlineOK    bool
+}
+
+func readProcFacts(procDir, pdir string) procFacts {
+	var p procFacts
+	if fi, err := os.Stat(pdir); err == nil {
+		p.mtime = Stamp{Unix: fi.ModTime().Unix(), OK: true}
+	}
+	p.start = statStart(procDir, pdir)
+	if b, ok := readCapped(filepath.Join(pdir, "cmdline")); ok {
+		p.cmdline, p.cmdlineOK = splitCmdline(b), true
+	}
+	return p
 }
 
 // sampleNow reads the wall clock for Freshness.Now. It is called LAST, after the
