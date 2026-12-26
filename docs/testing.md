@@ -192,7 +192,12 @@ is the one CI built. The two halves of the supply chain:
   HTTPS-served `.sha256`, and installs every binary and configuration file
   root-owned without group or other write. CI and the release workflow (before
   `docker push`) check the owner and mode of those files in the built image with
-  `scripts/verify-image-files.sh`.
+  `scripts/verify-image-files.sh <image> <kubernetes-version>`, which also checks
+  the bundled toolchain against that release (kubeadm and crictl minor, the
+  containerd sandbox image, etcdctl/etcdutl from the verified etcd image, and the
+  kubeadm upgrade surface). It needs only the image, so run it after a local
+  `make image` with the `KUBERNETES_VERSION` you built: a clean local run means
+  these CI steps pass.
 - **Publish-time (outputs):** the `Release` workflow attaches, to every published
   image (by digest) and to the release binary, a **keyless SLSA build-provenance
   attestation** and a **CycloneDX SBOM attestation**, signed via the workflow's OIDC
