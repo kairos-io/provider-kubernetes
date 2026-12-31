@@ -147,13 +147,64 @@ func Collect(ctx context.Context, opts Options) Inputs {
 	return in
 }
 
+// runAbandonGrace is how long runBounded waits past ExecTimeout for the
+// runner to return on its own before abandoning it. A runner that honors its
+// context returns well inside it, so its failure is still classified normally.
+const runAbandonGrace = time.Second
+
 // runBounded runs one command under ExecTimeout and reduces the outcome to
 // the output (only on a clean exit 0 within the size cap) or a Failure. The
 // runner's error text is intentionally dropped here.
+//
+// The Run is abandoned, not waited for, if it has not returned by ExecTimeout
+// plus runAbandonGrace. exec.Cmd.Wait calls Process.Wait BEFORE it looks at the
+// context or WaitDelay, so a child stuck in D state -- containerd config dump
+// re-reading a config on a hung mount, for one (MEASURED) -- makes Run block
+// forever whatever its context says, even after watchCtx has sent SIGKILL.
+// The pattern is boundFS's: a buffered channel so an abandoned goroutine never
+// blocks on its send, the runner read into a local before the goroutine
+// starts, no run at all on an already-expired context, and a panic carried
+// back and re-raised here. Nothing the abandoned Run does later can reach a
+// line: the three commands are read-only and ExecRunner.Run never logs.
 func runBounded(ctx context.Context, r kubeadm.Runner, args ...string) ExecOutput {
+	if ctx.Err() != nil {
+		return ExecOutput{Failure: FailureTimeout}
+	}
 	ectx, cancel := context.WithTimeout(ctx, ExecTimeout)
 	defer cancel()
-	res, err := r.Run(ectx, args...)
+	type result struct {
+		res      kubeadm.Result
+		err      error
+		panicked bool
+		p        any
+	}
+	ch := make(chan result, 1)
+	runner := r
+	go func() {
+		defer func() {
+			if p := recover(); p != nil {
+				ch <- result{panicked: true, p: p}
+			}
+		}()
+		res, err := runner.Run(ectx, args...)
+		ch <- result{res: res, err: err}
+	}()
+	var out result
+	select {
+	case out = <-ch:
+	case <-ectx.Done():
+		t := time.NewTimer(runAbandonGrace)
+		defer t.Stop()
+		select {
+		case out = <-ch:
+		case <-t.C:
+			return ExecOutput{Failure: FailureTimeout}
+		}
+	}
+	if out.panicked {
+		panic(out.p)
+	}
+	res, err := out.res, out.err
 	if err != nil {
 		switch {
 		case ectx.Err() != nil || errors.Is(err, context.DeadlineExceeded):

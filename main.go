@@ -125,6 +125,12 @@ func main() {
 	args := os.Args[1:]
 	if len(args) > 0 {
 		switch args[0] {
+		// FIRST, before any logging or other setup, so the helper inherits
+		// nothing from another code path. Hidden: not in printUsage. It is the
+		// child half of import-images' self-report (ADR-20-A4) and is not a
+		// trust boundary -- anyone may run it, with their own privileges.
+		case verifierreport.HelperSubcommand:
+			os.Exit(verifierreport.HelperMain(args[1:]))
 		case "reconcile":
 			os.Exit(runReconcile(args[1:]))
 		case "reset":
@@ -351,10 +357,19 @@ func runImportImages(args []string) int {
 	// ADR-20 V7: report what was OBSERVED about the pull-time verifier's
 	// configuration. It runs BEFORE Import because Import's summary line must
 	// stay the last line this command logs, in both modes (including
-	// --verify-only) and before Import's not-bundled early return. It has its
-	// own context, created from Background, so Import's budget is untouched,
-	// and it has no return value: it can never change the exit code below.
-	verifierreport.ObserveAndLog(context.Background(), verifierreport.Options{})
+	// --verify-only) and before Import's not-bundled early return. It has no
+	// return value: it can never change the exit code below.
+	//
+	// It runs in a helper PROCESS (ADR-20-A4), not in this one. A read that
+	// hangs on a FUSE mount leaves its thread in an uninterruptible wait that
+	// even SIGKILL cannot end, and a process cannot exit while it has such a
+	// thread; a parent is never held by a stuck child. So this call costs at
+	// most about 22s whatever the filesystem does, and this process can always
+	// exit afterwards. That time comes out of Import's 5-minute budget above,
+	// which is created first: 22s + 5m stays inside the unit's
+	// TimeoutStartSec=360 only so long as Import itself cannot hang in an
+	// uninterruptible wait, which it still can (OQ-20-A4-1).
+	verifierreport.ObserveAndLogIsolated()
 	// Import's summary line carries the outcome and must stay the last line this
 	// command logs (CI, the release gate and the e2e tests read it as such).
 	res := imageimport.Import(ctx, kubeadm.CtrRunner(), verifyOnly)

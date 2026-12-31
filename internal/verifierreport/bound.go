@@ -41,8 +41,10 @@ var testHookFS func(path string)
 // mount import-images still hangs, at EXIT instead of mid-report, and the unit
 // is held to TimeoutStartSec. No in-process bound can fix that; only moving
 // the syscall into a child process the parent never waits for can, since a
-// parent is not held by a stuck child (also measured). That is tracked as the
-// second stage of R-20-A3-4.
+// parent is not held by a stuck child (also measured). That is why
+// import-images runs the whole report in a helper process (helper.go,
+// ADR-20-A4); boundFS still runs inside the helper, because it is what keeps
+// the report complete and each hang charged to the path that hung.
 //
 // The bound is still worth having on its own: the report is never the thing
 // that stops the images being imported, and a hang that the kernel CAN

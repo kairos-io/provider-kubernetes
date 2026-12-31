@@ -678,13 +678,39 @@ error, with the nine config-file facts `unobserved`, a few seconds later, and
 reference copy yields `unavailable`. The report never names the hang as the
 cause, because a slow read and a hung one look the same from here.
 
-One limit remains, and it is the kernel's: on a **FUSE** mount whose daemon
-never answers, the thread left waiting cannot be interrupted, not even by
-SIGKILL, so the `import-images` process cannot exit and the
-`provider-kubernetes-image-import` unit is held to its 360-second start
-timeout, delaying kubelet. Placing such a mount over these paths needs mount
-privileges, which would equally let you hang containerd itself. Moving these
-reads into a child process that can be abandoned is planned.
+**The report runs in a helper process, so a hang cannot hold the import.** On
+a FUSE mount whose daemon never answers, a thread left waiting cannot be
+interrupted, not even by SIGKILL, and a process with such a thread cannot
+exit. So `import-images` runs the report in a child process (the same binary,
+re-executed through `/proc/self/exe` with an empty environment) and gives up
+on it if it has not signaled completion within 20 seconds, or has not exited
+2 seconds after signaling. A parent is never held by a stuck child, so the
+report costs the import at most about 22 seconds. When it gives up, the
+parent logs one line of its own:
+
+- `verifier-report: incomplete: the report helper ended or was abandoned before signaling completion; ...`
+  at **error**: some or all of the report is missing, and no line says why.
+- `verifier-report: the report helper signaled completion but did not exit within 2s and was abandoned; ...`
+  at **warn**: the report above it is usually complete, but the helper is
+  still stuck, typically in a read on a hung mount.
+- `verifier-report: not run: the report helper could not be started; no observation was made`
+  at **error**.
+
+Every line ends by saying that any observation not logged above was not made.
+None names a cause, because the parent cannot see one.
+
+A helper that is stuck stays in the unit's cgroup until the mount is
+released or the node reboots. systemd cannot kill it either, so stopping or
+restarting `provider-kubernetes-image-import` spends four stop-timeout phases
+on it before giving up; the unit sets `TimeoutStopSec=10s`, which caps that at
+about 40 seconds (it would be six minutes at systemd's default). For a FUSE
+mount, ending its daemon releases the helper at once, as does aborting the
+connection: `echo 1 > /sys/fs/fuse/connections/<N>/abort`. A hung block
+device under an ordinary filesystem (nbd, iSCSI, multipath with
+`queue_if_no_path`) or a virtiofs share has no such escape, and the helper
+stays until the device returns or the node reboots. Placing any of these
+under the report's paths needs mount privileges, which would equally let you
+hang containerd itself.
 
 `differs` logs at **info**, and it names no cause. A difference fires on an
 added comment exactly as readily as on a weakened setting, so it carries no

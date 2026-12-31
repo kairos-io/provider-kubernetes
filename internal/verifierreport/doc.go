@@ -144,11 +144,14 @@
 // the same path immediately afterwards, so the hang would merely have moved
 // there.
 //
-// RESIDUAL (measured, see bound.go): against a FUSE mount whose daemon never
-// answers, the abandoned thread waits uninterruptibly and the PROCESS cannot
-// exit, so import-images is still held to TimeoutStartSec -- after the report
-// and after the images are imported. Closing that needs the syscalls in a
-// child process the parent abandons; that is R-20-A3-4 stage 2.
+// Against a FUSE mount whose daemon never answers, the abandoned thread waits
+// uninterruptibly and the PROCESS cannot exit (measured, see bound.go). So
+// import-images does not run the report itself: ObserveAndLogIsolated runs it
+// in a helper process (HelperSubcommand, helper.go) and abandons the helper
+// if it does not signal completion and exit in time (ADR-20-A4). A parent is
+// never held by a stuck child, so import-images always exits; the cost of the
+// report to it is bounded at about 22s whatever the filesystem does. The
+// helper may then outlive the unit, stuck, until the mount is released.
 //
 // FORBIDDEN: the report must never repair ConfigPath. A privileged write driven
 // by a content comparison would stomp a deliberate local customization and hand

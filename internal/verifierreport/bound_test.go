@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kairos-io/provider-kubernetes/internal/kubeadm"
 )
 
 // These tests are R-20-A3-4. The hazard is not a wrong answer but a syscall
@@ -278,4 +280,55 @@ func TestCollectIsBoundedWithEachOtherPathHung(t *testing.T) {
 			tc.check(t, in)
 		})
 	}
+}
+
+// neverRunner is a Runner that never returns, whatever its context says: what
+// exec.Cmd.Run does when its child is stuck in D state (MEASURED, M1b).
+type neverRunner struct {
+	started atomic.Int32
+	release chan struct{}
+}
+
+func (n *neverRunner) Run(context.Context, ...string) (kubeadm.Result, error) {
+	n.started.Add(1)
+	<-n.release
+	return kubeadm.Result{}, nil
+}
+
+func TestRunBoundedAbandonsARunnerThatNeverReturns(t *testing.T) {
+	n := &neverRunner{release: make(chan struct{})}
+	t.Cleanup(func() { close(n.release) })
+	start := time.Now()
+	got := runBounded(context.Background(), n, "config", "dump")
+	took := time.Since(start)
+	if got.Failure != FailureTimeout {
+		t.Errorf("failure = %v, want FailureTimeout", got.Failure)
+	}
+	if limit := ExecTimeout + runAbandonGrace + time.Second; took > limit {
+		t.Errorf("runBounded took %s, bound %s", took, limit)
+	}
+}
+
+func TestRunBoundedDoesNotStartOnAnExpiredContext(t *testing.T) {
+	n := &neverRunner{release: make(chan struct{})}
+	t.Cleanup(func() { close(n.release) })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := runBounded(ctx, n, "config", "dump"); got.Failure != FailureTimeout {
+		t.Errorf("failure = %v, want FailureTimeout", got.Failure)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n.started.Load() != 0 {
+		t.Error("the runner was started on an already-expired context")
+	}
+}
+
+func TestRunBoundedRepanicsARunnerPanicInTheCaller(t *testing.T) {
+	defer func() {
+		if r := recover(); r != "boom" {
+			t.Fatalf("recovered %v, want the runner's panic", r)
+		}
+	}()
+	runBounded(context.Background(), &fakeRunner{panicVal: "boom"}, "x")
+	t.Fatal("runBounded returned instead of re-panicking")
 }

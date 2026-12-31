@@ -27,7 +27,10 @@ linters:
     # ADR-1-A1: every privileged exec uses an absolute path and a closed
     # environment, built exclusively by internal/kubeadm's runner constructors
     # (DefaultRunner/KubectlRunner/CtrRunner/SystemctlRunner) or
-    # internal/etcdsnapshot.SaveCommand. Nothing else may import os/exec.
+    # internal/etcdsnapshot.SaveCommand, plus internal/selfexec.Spawn, which
+    # re-execs only the running binary through the literal /proc/self/exe with
+    # a fixed two-element argv and an empty environment (ADR-20-A4). Nothing
+    # else may import os/exec.
     depguard:
       rules:
         no-os-exec:
@@ -36,10 +39,11 @@ linters:
             - "!$test"
             - "!**/internal/kubeadm/runner.go"
             - "!**/internal/etcdsnapshot/snapshot.go"
+            - "!**/internal/selfexec/selfexec.go"
             - "!**/test/e2e/**"
           deny:
             - pkg: os/exec
-              desc: "ADR-1-A1: exec only via kubeadm.{Default,Kubectl,Ctr,Containerd,Systemctl}Runner or etcdsnapshot.SaveCommand"
+              desc: "ADR-1-A1: exec only via kubeadm.{Default,Kubectl,Ctr,Containerd,Systemctl}Runner, etcdsnapshot.SaveCommand or selfexec.Spawn (ADR-20-A4)"
         # ADR-20-A1: internal/imagelock is a leaf linked into the root-exec'd
         # image verifier. Fast feedback only; the gate is
         # internal/imagelock/deps_test.go's closure allow-list.

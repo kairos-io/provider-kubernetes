@@ -30,4 +30,17 @@ RemainAfterExit=yes
 # Bounded so a stuck import can never block boot indefinitely (#4099-1); the
 # subcommand itself also caps its work (5 minute deadline).
 TimeoutStartSec=360
+# Short on purpose (ADR-20-A4, security review F3). The unit has no ExecStop, so
+# stopping it only matters while a process is still in its cgroup. During
+# activation that is the import-images process, which has no SIGTERM handler
+# and dies at once; an interrupted `ctr import` leaves only an ingest or lease
+# that containerd garbage-collects, the same outcome as with the 90s default.
+# After activation the only process left can be the verifier report's helper,
+# stuck in an uninterruptible wait on a hung mount, which no signal can end:
+# systemd then spends four TimeoutStopSec phases on it before giving up
+# (MEASURED: 4 x 90s = 6 minutes with the default). 10s bounds that at about
+# 40s on any stop, restart or shutdown. Do NOT use KillMode=process or
+# KillMode=none instead: they would also orphan a live `ctr` on a stop during
+# import.
+TimeoutStopSec=10s
 ExecStart=/system/providers/agent-provider-kubernetes import-images
