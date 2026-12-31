@@ -1,6 +1,7 @@
 package verifierreport
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -62,7 +63,7 @@ func TestInstalledConfigFifoIsReportedNotOpened(t *testing.T) {
 
 	var got ConfigContent
 	withinDeadline(t, "collectConfigContent on a FIFO", func() {
-		got = collectConfigContent(installed, reference)
+		got = collectConfigContent(context.Background(), installed, reference)
 	})
 
 	if got.Installed.State != PathPresent || got.Installed.Kind == KindRegular {
@@ -164,7 +165,7 @@ func TestSizeMismatchIsDiffersWithoutReading(t *testing.T) {
 
 	var got ConfigContent
 	withinDeadline(t, "collectConfigContent on a huge installed file", func() {
-		got = collectConfigContent(installed, reference)
+		got = collectConfigContent(context.Background(), installed, reference)
 	})
 	if got.Installed.SHA256 != "" || got.Reference.SHA256 != "" {
 		t.Error("sizes already differ, so neither file should have been opened")
@@ -185,7 +186,7 @@ func TestConfigContentAbsentPaths(t *testing.T) {
 
 	// A missing REFERENCE is an instrument limit: the record ships in the same
 	// image as the reader, so its absence says nothing about the installed file.
-	got := collectConfigContent(real, missing)
+	got := collectConfigContent(context.Background(), real, missing)
 	if got.Reference.State != PathAbsent {
 		t.Errorf("reference state = %q, want %q", got.Reference.State, PathAbsent)
 	}
@@ -197,7 +198,7 @@ func TestConfigContentAbsentPaths(t *testing.T) {
 	// differs (no content was compared) nor unavailable, whose text says nothing
 	// about the installed side. Deleting the file is the cheapest way to close
 	// the whole config channel, so it must not be the quietest (R-20-A3-1).
-	got = collectConfigContent(missing, real)
+	got = collectConfigContent(context.Background(), missing, real)
 	if p, _ := provenance(got); p != ProvenanceInstalledUnreadable {
 		t.Errorf("provenance = %q, want %q", p, ProvenanceInstalledUnreadable)
 	}
@@ -220,10 +221,10 @@ func TestConfigContentIdenticalAndDifferingBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if p, _ := provenance(collectConfigContent(a, b)); p != ProvenanceImageBaked {
+	if p, _ := provenance(collectConfigContent(context.Background(), a, b)); p != ProvenanceImageBaked {
 		t.Errorf("identical files = %q, want %q", p, ProvenanceImageBaked)
 	}
-	got := collectConfigContent(a, c)
+	got := collectConfigContent(context.Background(), a, c)
 	if got.Installed.Size != got.Reference.Size {
 		t.Fatal("test setup: these files must be the same size")
 	}

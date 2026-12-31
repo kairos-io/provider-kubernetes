@@ -1,6 +1,7 @@
 package verifierreport
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -63,7 +64,10 @@ func lstatContent(path string) FileContent {
 //     unit to TimeoutStartSec=360: six minutes of boot, then a failed unit --
 //     a self-report taking down the boot it only meant to describe, which
 //     doc.go forbids outright. Opening a FIFO O_RDONLY|O_NONBLOCK returns at
-//     once instead of waiting for a writer.
+//     once instead of waiting for a writer. O_NONBLOCK closes the blocking
+//     OPEN only: it does nothing for a READ of a regular file on a hung FUSE or
+//     network mount, which is why every call of this function is wrapped in
+//     boundFS (R-20-A3-4). Do not call it unbounded.
 //   - O_NOFOLLOW, because the caller's Lstat and this open are two syscalls with
 //     a window between them. A symlink swapped in after the Lstat is refused
 //     with ELOOP rather than followed somewhere else.
@@ -110,10 +114,20 @@ func hashRegularFile(path string) (string, Failure) {
 // appending megabytes to the installed file would blow the cap, fail the read,
 // and report the quieter "unavailable" instead of the difference that is
 // plainly there.
-func collectConfigContent(installedPath, referencePath string) ConfigContent {
+//
+// Every syscall here is bounded separately by boundFS, and a timeout is charged
+// to the SIDE that hung: provenance() classifies installed-side failures before
+// reference-side ones (R-20-A3-1), and that is only sound if a hang on the
+// reference is never recorded against the installed file, or the reverse. A
+// hung Lstat is PathUnobservable; a hung hash is FailureTimeout with no digest.
+//
+// Once the installed hash has failed, the reference is not hashed: provenance()
+// returns installed-unreadable whatever the reference holds, so a second read
+// could change nothing and could only add a second hang to the boot.
+func collectConfigContent(ctx context.Context, installedPath, referencePath string) ConfigContent {
 	c := ConfigContent{
-		Installed: lstatContent(installedPath),
-		Reference: lstatContent(referencePath),
+		Installed: boundedLstatContent(ctx, installedPath),
+		Reference: boundedLstatContent(ctx, referencePath),
 	}
 	// Anything but two regular files is settled by the Lstat alone, and is
 	// reported as what it is rather than opened.
@@ -124,7 +138,33 @@ func collectConfigContent(installedPath, referencePath string) ConfigContent {
 	if c.Installed.Size != c.Reference.Size {
 		return c
 	}
-	c.Installed.SHA256, c.Installed.Failure = hashRegularFile(installedPath)
-	c.Reference.SHA256, c.Reference.Failure = hashRegularFile(referencePath)
+	c.Installed.SHA256, c.Installed.Failure = boundedHash(ctx, installedPath)
+	if c.Installed.Failure != FailureNone {
+		return c
+	}
+	c.Reference.SHA256, c.Reference.Failure = boundedHash(ctx, referencePath)
 	return c
+}
+
+// boundedLstatContent is lstatContent under boundFS. A timeout is
+// PathUnobservable, which provenance() already treats as "could not be read".
+func boundedLstatContent(ctx context.Context, path string) FileContent {
+	return boundFS(ctx, path, FileContent{State: PathUnobservable, Failure: FailureTimeout},
+		func() FileContent { return lstatContent(path) })
+}
+
+// hashOutcome carries hashRegularFile's two results through boundFS.
+type hashOutcome struct {
+	sum  string
+	fail Failure
+}
+
+// boundedHash is hashRegularFile under boundFS. A timeout is an empty digest
+// with FailureTimeout, never a partial digest.
+func boundedHash(ctx context.Context, path string) (string, Failure) {
+	o := boundFS(ctx, path, hashOutcome{fail: FailureTimeout}, func() hashOutcome {
+		s, f := hashRegularFile(path)
+		return hashOutcome{sum: s, fail: f}
+	})
+	return o.sum, o.fail
 }
