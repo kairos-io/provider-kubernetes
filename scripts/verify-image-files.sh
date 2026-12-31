@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# verify-image-files.sh <image> [--units-only]
+# verify-image-files.sh <image> <kubernetes-version>
+# verify-image-files.sh <image> --units-only
 #
 # Verify the owner and mode of the files the Dockerfile installs into a built
 # provider-kubernetes image. tar run as root keeps the owner stored in an archive
@@ -81,13 +82,29 @@
 #       path would leave a silent no-op that the other two cases still pass), and
 #       the same reference at a digest the lock does not pin exits exactly 1 with
 #       REFUSED on stdout (containerd reads the reason from stdout only).
+# Last, the bundled Kubernetes toolchain, against <kubernetes-version>, the
+# release the image was built for (CI and the release workflow pass the patch they
+# resolved; a local run passes the KUBERNETES_VERSION given to `make image`):
+#  (14) the bundled kubeadm and crictl are that release's minor;
+#  (15) containerd's sandbox_image is the pause image the bundled kubeadm expects
+#       for that release (C4), matched on the sandbox_image ASSIGNMENT only;
+#  (16) etcdctl and etcdutl report the version of the etcd image the bundled
+#       kubeadm pins (its tag minus -N, never hardcoded), and are byte-identical
+#       to /usr/local/bin/* of that image as bundled, reached only through the
+#       manifest images.lock pins with every blob hashed against its digest
+#       (ADR-12-A1). Their owner and mode are in (2);
+#  (17) the bundled kubeadm still has every subcommand and flag the provider
+#       drives for upgrades and repairs (ADR-12), so an upstream removal or rename
+#       fails here instead of during an upgrade.
 # S19-11 requires (10)-(12) on the e2e node image as well, which FROM-derives the
 # release image and used to re-run `systemctl enable ... || true`: pass
 # --units-only to check just those on a derived image.
 # CI runs it on every supported minor and the release workflow runs it before
-# `docker push`, so both gates run the same checks.
+# `docker push`, so both gates run the same checks. Every check runs locally
+# against an image `make image` built: none needs anything from GitHub Actions.
 #
-# Requires: bash, docker.
+# Requires: bash, docker. The full mode also needs jq, GNU tar, gzip and GNU
+# coreutils on the host for (16) (all on ubuntu-latest).
 set -euo pipefail
 export LC_ALL=C
 
@@ -331,22 +348,56 @@ readonly FORBIDDEN_UNIT_NAMES=(
   'provider-kubernetes-*.service.d'
 )
 
+# (14)-(17) The bundled toolchain. kubeadm is always asked about an explicit
+# release and repository: without --kubernetes-version it resolves a remote
+# "stable" label, which would make the expected images network-dependent.
+readonly KUBERNETES_REPOSITORY=registry.k8s.io
+# (16) The tools extracted from the verified etcd image (ADR-12-A1), and where that
+# image keeps them.
+readonly ETCD_TOOLS=(etcdctl etcdutl)
+readonly ETCD_IMAGE_TOOL_DIR=usr/local/bin
+# (17) Every kubeadm subcommand the provider drives for upgrades and repairs, with
+# the flag it relies on: "<subcommand>|<flag>". An empty flag asserts only that the
+# subcommand exists.
+readonly KUBEADM_UPGRADE_SURFACE=(
+  'upgrade apply|--yes'                     # kubeadm upgrade apply <ver> --yes
+  'upgrade apply|--certificate-renewal'     #   --certificate-renewal=true
+  'upgrade node|'                           # follower / worker convergence
+  'init phase kubelet-start|--config'       # ADR-12-R1 API-free repair
+  'init phase upload-certs|--config'        # cert key via config, never argv (ADR-11 #3, ADR-12 B3)
+)
+
+usage() {
+  echo "usage: $0 <image> <kubernetes-version>   (every check)" >&2
+  echo "       $0 <image> --units-only           (the unit layout only, (10)-(12))" >&2
+  [ $# -eq 0 ] || echo "$*" >&2
+  exit 2
+}
 MODE=full
+K8S=""
 case "$#" in
-  1) : ;;
   2)
     case "$2" in
       --units-only) MODE=units ;;
-      *) echo "usage: $0 <image> [--units-only] (got '$2')" >&2; exit 2 ;;
+      *) K8S="$2" ;;
     esac
     ;;
-  *) echo "usage: $0 <image> [--units-only]" >&2; exit 2 ;;
+  1) usage "the full check needs the Kubernetes version the image was built for, e.g. v1.37.0" ;;
+  *) usage ;;
 esac
 readonly MODE
 IMG="$1"
 case "$IMG" in
-  "" | -*) echo "usage: $0 <image> [--units-only] (got an empty or option-like argument '${IMG}')" >&2; exit 2 ;;
+  "" | -*) usage "got an empty or option-like image argument '${IMG}'" ;;
 esac
+# MINOR is the release's "<major>.<minor>", which (14) and (17) compare against.
+MINOR=""
+if [ "$MODE" = full ]; then
+  [[ "$K8S" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] \
+    || usage "'${K8S}' is not a Kubernetes release version such as v1.37.0"
+  MINOR="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+fi
+readonly K8S MINOR
 
 fail() { echo "$*" >&2; exit 1; }
 
@@ -584,6 +635,173 @@ check_image_verifier() {
   done <<< "$lock_text"
   [ "$nrefs" -gt 0 ] || fail "${BUNDLE_LOCK} lists no image ref"
   echo "ok: all ${nrefs} refs in ${BUNDLE_LOCK} are pinned in ${CONTAINERD_CONFIG}"
+}
+
+# kubeadm_images: the images the bundled kubeadm expects for K8S.
+kubeadm_images() {
+  in_image /usr/bin/kubeadm config images list \
+    --kubernetes-version "$K8S" --image-repository "$KUBERNETES_REPOSITORY"
+}
+
+# (14) The bundled kubeadm and crictl are the release's minor.
+check_toolchain_minor() {
+  local kubeadm_v crictl_v
+  kubeadm_v="$(in_image /usr/bin/kubeadm version -o short)" || fail "the bundled kubeadm did not report its version"
+  crictl_v="$(in_image /usr/bin/crictl --version)" || fail "the bundled crictl did not report its version"
+  case "$kubeadm_v" in
+    "v${MINOR}."*) ;;
+    *) fail "kubeadm minor mismatch: want v${MINOR}.x, got ${kubeadm_v}" ;;
+  esac
+  # cri-tools publishes one release per minor, v<minor>.0.
+  case "$crictl_v" in
+    *"v${MINOR}."*) ;;
+    *) fail "crictl minor mismatch: want v${MINOR}.x, got ${crictl_v}" ;;
+  esac
+  echo "ok: kubeadm ${kubeadm_v} and ${crictl_v} are the k8s ${MINOR} toolchain"
+}
+
+# (15) C4: containerd's sandbox_image is the pause kubeadm expects. The match is on
+# the sandbox_image ASSIGNMENT: pinned_images (ADR-20, generated from images.lock)
+# carries the same pause ref, so a match over the whole file finds it twice while
+# nothing is wrong. Two sandbox_image lines still fail, which is correct: a
+# duplicated key is a real problem. The Dockerfile's kubeadm-derived rewrite and its
+# own grep are the primary gate; this is the check on the shipped artifact.
+check_sandbox_image() {
+  local want line got=()
+  want="$(kubeadm_images | grep -E '/pause:[0-9]')" \
+    || fail "could not resolve the pause image from the bundled kubeadm ${K8S}"
+  [ "$(printf '%s\n' "$want" | wc -l)" -eq 1 ] || fail "expected exactly one pause image from kubeadm, got: ${want}"
+  read_lines "$CONTAINERD_CONFIG"
+  for line in "${LINES[@]}"; do
+    [[ "$line" =~ ^sandbox_image[[:space:]]*= ]] || continue
+    [[ "$line" =~ (${KUBERNETES_REPOSITORY}/pause:[0-9.]+) ]] || fail "${CONTAINERD_CONFIG}: '${line}' names no ${KUBERNETES_REPOSITORY}/pause image"
+    got+=("${BASH_REMATCH[1]}")
+  done
+  [ "${#got[@]}" -eq 1 ] || fail "${CONTAINERD_CONFIG} has ${#got[@]} sandbox_image assignments, want exactly 1"
+  [ "${got[0]}" = "$want" ] || fail "pause mismatch (C4): containerd sandbox_image ${got[0]} != kubeadm ${want}"
+  echo "ok: containerd sandbox_image ${got[0]} is the pause kubeadm ${K8S} expects"
+}
+
+# (16) ADR-12-A1: etcdctl and etcdutl are the verified etcd image's. The bundled
+# archive is a canonical OCI image layout (ADR-16-A3), not a docker-save tarball:
+# there is no manifest.json member, and `docker load` cannot read an OCI layout on
+# the classic image store, so the tools are read straight out of the layer blobs,
+# reached ONLY through the manifest images.lock pins. Every blob is hashed against
+# the digest that named it, so nothing here trusts a tar member name, and no image
+# is loaded, so nothing local can be clobbered. The workdir and container are
+# removed on every exit.
+ETCD_WORK=""
+ETCD_CID=""
+cleanup_etcd() {
+  [ -z "$ETCD_CID" ] || docker rm -f "$ETCD_CID" >/dev/null 2>&1 || true
+  [ -z "$ETCD_WORK" ] || rm -rf -- "$ETCD_WORK"
+}
+check_etcd_tools() {
+  local etcd_ref etcd_tag want tool out first sel n lock_ref lock_tar lock_verified \
+    lock_manifest idx_manifest layers l i a b f
+  etcd_ref="$(kubeadm_images | grep '/etcd:')" \
+    || fail "could not resolve the etcd image from the bundled kubeadm ${K8S}"
+  [ "$(printf '%s\n' "$etcd_ref" | wc -l)" -eq 1 ] || fail "expected exactly one etcd image, got: ${etcd_ref}"
+  etcd_tag="${etcd_ref##*:}"
+  [[ "$etcd_tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]] || fail "unexpected etcd image tag '${etcd_tag}'"
+  want="${etcd_tag%-*}"
+  for tool in "${ETCD_TOOLS[@]}"; do
+    out="$(in_image "/usr/bin/${tool}" version)" || fail "the bundled ${tool} did not report its version"
+    first="${out%%$'\n'*}"
+    [ "$first" = "${tool} version: ${want}" ] \
+      || fail "${tool} version mismatch: got '${first}', want '${tool} version: ${want}' (kubeadm ${K8S} pins ${etcd_ref})"
+    echo "ok: ${first} (kubeadm ${K8S} pins ${etcd_ref})"
+  done
+
+  ETCD_WORK="$(mktemp -d)"
+  trap cleanup_etcd EXIT
+  local w="$ETCD_WORK"
+  in_image /usr/bin/cat -- "$BUNDLE_LOCK" > "$w/images.lock" || fail "could not read ${BUNDLE_LOCK} from the image"
+  sel='.images[] | select(.ref | test("/etcd:"))'
+  n="$(jq "[${sel}] | length" "$w/images.lock")"
+  [ "$n" -eq 1 ] || fail "images.lock has ${n} etcd entries, want 1"
+  lock_ref="$(jq -r "${sel} | .ref" "$w/images.lock")"
+  lock_tar="$(jq -r "${sel} | .tarball" "$w/images.lock")"
+  lock_verified="$(jq -r "${sel} | .verified" "$w/images.lock")"
+  lock_manifest="$(jq -r "${sel} | .manifestDigest" "$w/images.lock")"
+  [ "$lock_ref" = "$etcd_ref" ] || fail "images.lock etcd ${lock_ref} != kubeadm etcd ${etcd_ref}"
+  [ "$lock_verified" = true ] || fail "images.lock etcd entry is not signature-verified"
+  [[ "$lock_tar" =~ ^[A-Za-z0-9._-]+\.tar$ ]] || fail "unexpected etcd tarball name '${lock_tar}'"
+  [[ "$lock_manifest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "images.lock etcd manifestDigest '${lock_manifest}' is not sha256:<64 hex>"
+  in_image /usr/bin/cat -- "${BUNDLE_DIR}/${lock_tar}" > "$w/etcd.tar" || fail "could not read ${BUNDLE_DIR}/${lock_tar} from the image"
+
+  tar -xOf "$w/etcd.tar" index.json > "$w/index.json" || fail "the etcd archive has no index.json"
+  idx_manifest="$(grep -o '"digest":"sha256:[0-9a-f]\{64\}"' "$w/index.json" | sed -e 's#^"digest":"##' -e 's#"$##')" || true
+  if [ "$(grep -c . <<< "$idx_manifest")" -ne 1 ] || [ "$idx_manifest" != "$lock_manifest" ]; then
+    fail "etcd index.json names manifest '${idx_manifest}', images.lock pins ${lock_manifest}"
+  fi
+  tar -xOf "$w/etcd.tar" "blobs/sha256/${lock_manifest#sha256:}" > "$w/manifest.blob" || fail "the etcd archive lacks its manifest blob"
+  [ "$(sha256sum "$w/manifest.blob" | cut -d' ' -f1)" = "${lock_manifest#sha256:}" ] \
+    || fail "the etcd manifest blob's sha256 is not ${lock_manifest#sha256:}"
+  layers="$(tr -d ' \t\n\r' < "$w/manifest.blob" | sed -n 's#.*"layers":\[\([^]]*\)\].*#\1#p' | grep -o 'sha256:[0-9a-f]\{64\}')" || true
+  [ -n "$layers" ] || fail "the etcd manifest names no layers"
+  for tool in "${ETCD_TOOLS[@]}"; do : > "$w/hits.${tool}"; done
+  i=0
+  # The `|| [ -n ... ]` guard is deliberate: a last line without a trailing newline
+  # would otherwise be dropped silently, leaving a layer unchecked.
+  while IFS= read -r l || [ -n "$l" ]; do
+    [ -n "$l" ] || continue
+    i=$((i + 1))
+    tar -xOf "$w/etcd.tar" "blobs/sha256/${l#sha256:}" > "$w/layer.gz" || fail "the etcd archive lacks layer ${l}"
+    [ "$(sha256sum "$w/layer.gz" | cut -d' ' -f1)" = "${l#sha256:}" ] || fail "etcd layer ${i} blob sha256 != ${l}"
+    gzip -dc "$w/layer.gz" > "$w/layer.tar" || fail "etcd layer ${i} is not gzip"
+    tar -tf "$w/layer.tar" | sed -e 's#^\./##' > "$w/layer.names"
+    for tool in "${ETCD_TOOLS[@]}"; do
+      if grep -qx "${ETCD_IMAGE_TOOL_DIR}/\.wh\.${tool}" "$w/layer.names"; then
+        fail "etcd layer ${i} whiteouts ${tool}; refusing to guess what an overlay would resolve to"
+      fi
+      if grep -qx "${ETCD_IMAGE_TOOL_DIR}/${tool}" "$w/layer.names"; then
+        echo "$i" >> "$w/hits.${tool}"
+        tar -xOf "$w/layer.tar" "${ETCD_IMAGE_TOOL_DIR}/${tool}" > "$w/etcd-image-${tool}"
+      fi
+    done
+  done <<< "$layers"
+  for tool in "${ETCD_TOOLS[@]}"; do
+    n="$(grep -c . "$w/hits.${tool}")" || true
+    [ "$n" -eq 1 ] || fail "${ETCD_IMAGE_TOOL_DIR}/${tool} is in ${n} etcd layers, want exactly 1"
+  done
+  # docker create only materializes the image's filesystem for docker cp: the
+  # command is never started, and --pull never keeps it off any registry.
+  ETCD_CID="$(docker create --pull never --network none "$IMG" /usr/bin/etcdctl)" || fail "could not create a container from ${IMG}"
+  for tool in "${ETCD_TOOLS[@]}"; do
+    docker cp "${ETCD_CID}:/usr/bin/${tool}" "$w/final-image-${tool}" >/dev/null || fail "could not copy /usr/bin/${tool} out of ${IMG}"
+    for f in "$w/etcd-image-${tool}" "$w/final-image-${tool}"; do
+      if [ ! -f "$f" ] || [ -L "$f" ]; then fail "${f} is not a regular file"; fi
+    done
+    a="$(sha256sum "$w/etcd-image-${tool}" | cut -d' ' -f1)"
+    b="$(sha256sum "$w/final-image-${tool}" | cut -d' ' -f1)"
+    [ "$a" = "$b" ] || fail "/usr/bin/${tool} (sha256 ${b}) is not byte-identical to ${ETCD_IMAGE_TOOL_DIR}/${tool} of the verified ${lock_ref} (sha256 ${a})"
+    echo "ok: /usr/bin/${tool} is byte-identical to ${ETCD_IMAGE_TOOL_DIR}/${tool} of ${lock_ref} (layer $(cat "$w/hits.${tool}"), sha256 ${a})"
+  done
+}
+
+# (17) ADR-12: every subcommand and flag the provider drives for upgrades.
+# A subcommand is proven to exist by its OWN usage line, never by the exit status
+# of --help: cobra answers an unknown subcommand followed by --help with its
+# parent's help and exit 0, so `kubeadm upgrade nodez --help` succeeds. A flag must
+# appear as a whole flag in that subcommand's help, not as a prefix of a longer one.
+check_kubeadm_upgrade_surface() {
+  local entry sub flag help words=()
+  for entry in "${KUBEADM_UPGRADE_SURFACE[@]}"; do
+    sub="${entry%%|*}"
+    flag="${entry#*|}"
+    read -r -a words <<< "$sub"
+    help="$(in_image /usr/bin/kubeadm "${words[@]}" --help)" || fail "'kubeadm ${sub} --help' failed (bundled kubeadm ${MINOR})"
+    printf '%s\n' "$help" | grep -qE "^[[:space:]]+kubeadm ${sub}( |\$)" \
+      || fail "MISSING subcommand 'kubeadm ${sub}' (bundled kubeadm ${MINOR}): its help has no usage line for it"
+    if [ -z "$flag" ]; then
+      echo "ok: kubeadm ${sub} exists"
+      continue
+    fi
+    printf '%s\n' "$help" | grep -qE -- "(^|[[:space:],])${flag}([=[:space:]]|\$)" \
+      || fail "MISSING ${flag} in 'kubeadm ${sub}' (bundled kubeadm ${MINOR})"
+    echo "ok: kubeadm ${sub} supports ${flag}"
+  done
 }
 
 # (10)-(12) The ADR-19 U2 unit layout. This is the whole of --units-only, so it
@@ -830,6 +1048,12 @@ for entry in "${CLOSED_NAMES[@]}"; do
   echo "ok: ${entry%%=*} is not in the image and is closed by ${entry#*=}"
 done
 
-# (13) The ADR-20 image verifier. Last, because it execs the image's own binary a
-# few times and reads the containerd config again.
+# (13) The ADR-20 image verifier. After (1)-(9), because it execs the image's own
+# binary a few times and reads the containerd config again.
 check_image_verifier
+
+# (14)-(17) The bundled toolchain, against the release the image was built for.
+check_toolchain_minor
+check_sandbox_image
+check_etcd_tools
+check_kubeadm_upgrade_surface

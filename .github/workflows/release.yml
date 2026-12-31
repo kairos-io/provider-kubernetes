@@ -139,39 +139,18 @@ jobs:
             KUBERNETES_COMMIT="${{ steps.ver.outputs.kcommit }}" \
             CRICTL_VERSION="${{ steps.ver.outputs.crictl }}" \
             IMAGE="${minortag}"
-          # Verify the bundled toolchain matches before publishing.
-          got="$(docker run --rm --entrypoint /usr/bin/kubeadm "${minortag}" version -o short)"
-          case "$got" in
-            v${MINOR}.*) echo "verified kubeadm ${got}" ;;
-            *) echo "kubeadm mismatch: want v${MINOR}.x got ${got}" >&2; exit 1 ;;
-          esac
-          # etcdctl/etcdutl (extracted from the verified etcd image, ADR-12-A1) must
-          # match the etcd tag the bundled kubeadm pins, minus -N (never hardcoded).
-          etcd_ref="$(docker run --rm --entrypoint /usr/bin/kubeadm "${minortag}" \
-            config images list --kubernetes-version "${K8S}" \
-            --image-repository registry.k8s.io | grep '/etcd:')" \
-            || { echo "could not resolve the etcd image from the bundled kubeadm ${K8S}" >&2; exit 1; }
-          [ "$(printf '%s\n' "${etcd_ref}" | wc -l)" -eq 1 ] \
-            || { echo "expected exactly one etcd image, got: ${etcd_ref}" >&2; exit 1; }
-          etcd_tag="${etcd_ref##*:}"
-          [[ "${etcd_tag}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]] \
-            || { echo "unexpected etcd image tag '${etcd_tag}'" >&2; exit 1; }
-          for tool in etcdctl etcdutl; do
-            out="$(docker run --rm --entrypoint "/usr/bin/${tool}" "${minortag}" version)"
-            first="${out%%$'\n'*}"
-            [ "${first}" = "${tool} version: ${etcd_tag%-*}" ] \
-              || { echo "${tool} mismatch: want '${tool} version: ${etcd_tag%-*}' (${etcd_ref}) got '${first}'" >&2; exit 1; }
-            echo "verified ${first} (${etcd_ref})"
-          done
           # The bundle ships only in /system/provider-kubernetes/images, root-owned and
           # within half of every importer bound; every bundled control-plane tarball
           # imports under its EXACT ref (F-IMPORTREF); and the image's own
           # `import-images --verify-only` reports outcome=verified (ADR-16-A2). The
           # same script CI runs, before anything is published.
           bash scripts/verify-bundle-refs.sh "${minortag}" "${K8S}"
-          # Every file the image installs is root-owned without group/other write
-          # (the same script CI runs).
-          bash scripts/verify-image-files.sh "${minortag}"
+          # The files the image installs and its bundled toolchain against this
+          # release: owner and mode, exec paths and units, the image verifier, the
+          # kubeadm/crictl minor, the C4 pause image, etcdctl/etcdutl from the
+          # verified etcd image, and the kubeadm upgrade surface (the same script
+          # CI runs, before anything is published).
+          bash scripts/verify-image-files.sh "${minortag}" "${K8S}"
           docker push "${minortag}"
           # Capture the immutable digest of what we just pushed. Attestation MUST
           # target the digest, never a tag (ADR-15). RepoDigests is populated after
